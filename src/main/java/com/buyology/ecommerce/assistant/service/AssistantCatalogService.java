@@ -2,6 +2,7 @@ package com.buyology.ecommerce.assistant.service;
 
 import com.buyology.ecommerce.assistant.dto.AssistantProductCard;
 import com.buyology.ecommerce.common.response.ApiResponse;
+import com.buyology.ecommerce.common.utils.CountryCodeUtil;
 import com.buyology.ecommerce.product.dto.CategoryLocalizedResponse;
 import com.buyology.ecommerce.product.dto.ProductFilterRequest;
 import com.buyology.ecommerce.product.dto.ProductResponse;
@@ -89,6 +90,7 @@ public class AssistantCatalogService {
      */
     @Transactional(readOnly = true)
     public String catalogOverview(String language, String countryCode, String currency) {
+        countryCode = CountryCodeUtil.catalogCode(countryCode);
         String key = normaliseLanguage(language) + "|" + safe(countryCode) + "|" + safe(currency);
         AtomicReference<CachedOverview> slot = overviewCache.computeIfAbsent(key, k -> new AtomicReference<>());
         CachedOverview cached = slot.get();
@@ -157,6 +159,7 @@ public class AssistantCatalogService {
         if (query == null || query.isBlank() || limit <= 0) {
             return List.of();
         }
+        countryCode = CountryCodeUtil.catalogCode(countryCode);
         ProductFilterRequest filter = new ProductFilterRequest();
         filter.setQ(query.trim());
         try {
@@ -176,6 +179,7 @@ public class AssistantCatalogService {
         if (ids == null || ids.isEmpty()) {
             return List.of();
         }
+        countryCode = CountryCodeUtil.catalogCode(countryCode);
         try {
             return unwrapList(productService.getProductsByIds(
                     ids, normaliseLanguage(language), countryCode, currency));

@@ -252,6 +252,7 @@ public class UserAddressService {
         String upper = code.toUpperCase();
         if (upper.equals("AZ")) return "AZE";
         if (upper.equals("AE")) return "UAE";
+        if (upper.equals("IN")) return "IND";
         return upper;
     }
 }
