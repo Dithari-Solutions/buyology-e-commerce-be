@@ -32,12 +32,26 @@ class PartnershipApplicationTest {
             assertTrue(validator.validate(invalid).stream().anyMatch(v->v.getPropertyPath().toString().equals("whyBuyology")));
         }
     }
+    static Map<String,Boolean> indiaAnswers() { Map<String,Boolean> result=new HashMap<>(); PartnershipApplication.ANSWER_KEYS_IN.forEach(k->result.put(k,true)); return result; }
+    static PartnershipApplication india() { return application(indiaAnswers(),List.of("RESELLER"),"₹3–5 lakh",null,"","IN"); }
     @Test void indiaSiteUsesRupeeRangesOnly() {
-        assertTrue(validator.validate(application(answers(),List.of("STOCKIST"),"₹50–75 lakh",null,"","IN")).isEmpty());
-        assertTrue(validator.validate(application(answers(),List.of("STOCKIST"),"Investment available subject to final business plan",null,"","IN")).isEmpty());
-        assertFalse(validator.validate(application(answers(),List.of("STOCKIST"),"USD 50,000–75,000",null,"","IN")).isEmpty());
-        assertFalse(validator.validate(application(answers(),List.of("STOCKIST"),"₹50–75 lakh",null,"")).isEmpty());
+        assertTrue(validator.validate(india()).isEmpty());
+        for (String range : PartnershipApplication.INVESTMENTS_INR) assertTrue(validator.validate(application(indiaAnswers(),List.of("STOCKIST"),range,null,"","IN")).isEmpty(), range);
+        assertFalse(validator.validate(application(indiaAnswers(),List.of("STOCKIST"),"USD 50,000–75,000",null,"","IN")).isEmpty());
+        assertFalse(validator.validate(application(indiaAnswers(),List.of("STOCKIST"),"₹50–75 lakh",null,"","IN")).isEmpty(), "the first rupee bands are retired");
+        assertFalse(validator.validate(application(answers(),List.of("STOCKIST"),"₹3–5 lakh",null,"")).isEmpty());
         assertFalse(validator.validate(application(answers(),List.of("STOCKIST"),"USD 50,000–75,000",null,"","AE")).isEmpty());
+    }
+    @Test void eachSiteRequiresItsOwnQuestions() {
+        assertFalse(validator.validate(application(answers(),List.of("STOCKIST"),"₹3–5 lakh",null,"","IN")).isEmpty(), "India asks no monthly sales targets");
+        assertFalse(validator.validate(application(indiaAnswers(),List.of("STOCKIST"),"USD 50,000–75,000",null,"")).isEmpty(), "the main site still asks them");
+        Map<String,Boolean> missing=indiaAnswers(); missing.remove("localNetworking"); missing.put("growthSales",true);
+        assertFalse(validator.validate(application(missing,List.of("STOCKIST"),"₹3–5 lakh",null,"","IN")).isEmpty());
+    }
+    @Test void resellerIsAnIndiaPartnershipOnly() {
+        assertTrue(validator.validate(india()).isEmpty());
+        assertFalse(validator.validate(application(answers(),List.of("RESELLER"),"USD 50,000–75,000",null,"")).isEmpty());
+        for (String partnership : PartnershipApplication.PARTNERSHIPS) assertTrue(validator.validate(application(indiaAnswers(),List.of(partnership),"₹5–10 lakh",null,"","IN")).isEmpty(), partnership);
     }
     @Test void storedRequestsFromBeforeTheMarketFieldStillRead() throws Exception {
         ObjectMapper mapper=new ObjectMapper(); PartnershipApplication a=valid();

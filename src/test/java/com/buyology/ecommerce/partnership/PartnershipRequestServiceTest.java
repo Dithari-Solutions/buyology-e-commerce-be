@@ -44,7 +44,7 @@ class PartnershipRequestServiceTest {
         assertEquals(a.whyBuyology(),service.list(0,null).content().get(0).application().whyBuyology());
     }
     @Test void indiaSubmissionRecordsItsMarket() throws Exception {
-        PartnershipApplication a=PartnershipApplicationTest.application(PartnershipApplicationTest.answers(),List.of("STOCKIST"),"₹50–75 lakh",null,"","IN");
+        PartnershipApplication a=PartnershipApplicationTest.india();
         when(repository.findById(a.requestId())).thenReturn(Optional.of(stored(a)));
         service.submit(a);
         verify(repository).insertOnce(eq(a.requestId()),anyString(),eq("IN"));
