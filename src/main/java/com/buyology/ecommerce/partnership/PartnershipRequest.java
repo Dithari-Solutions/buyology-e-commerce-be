@@ -15,7 +15,9 @@ public class PartnershipRequest {
     @Column(name="email_status", nullable=false, length=20) private String emailStatus = "PENDING";
     @Column(name="email_attempts", nullable=false) private int emailAttempts;
     @Column(name="next_email_attempt", nullable=false) private Instant nextEmailAttempt;
+    @Column(length=2) private String market;
     public UUID getId() { return id; }
+    public String getMarket() { return market; }
     public String getPayload() { return payload; }
     public String getStatus() { return status; }
     public void setStatus(String status) { this.status=status; }

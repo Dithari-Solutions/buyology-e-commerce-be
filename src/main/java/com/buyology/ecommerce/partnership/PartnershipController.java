@@ -19,8 +19,8 @@ public class PartnershipController {
     }
     @GetMapping("/api/admin/partnership/requests")
     @PreAuthorize("hasRole('SUPERADMIN') or hasRole('CUSTOMER_SUPPORT') or @rbacPolicy.legacyAdmin()")
-    public ResponseEntity<ApiResponse<PartnershipRequestService.RequestPage>> list(@RequestParam(defaultValue="0") int page) {
-        return ApiResponse.success(service.list(page),"Partnership requests fetched");
+    public ResponseEntity<ApiResponse<PartnershipRequestService.RequestPage>> list(@RequestParam(defaultValue="0") int page, @RequestParam(required=false) String market) {
+        return ApiResponse.success(service.list(page,market),"Partnership requests fetched");
     }
     @ExceptionHandler(ResponseStatusException.class)
     public ResponseEntity<ApiResponse<Void>> handleRequestError(ResponseStatusException exception) {

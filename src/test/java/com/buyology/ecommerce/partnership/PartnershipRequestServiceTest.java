@@ -26,22 +26,38 @@ class PartnershipRequestServiceTest {
         PartnershipApplication a=PartnershipApplicationTest.valid();
         when(repository.findById(a.requestId())).thenReturn(Optional.of(stored(a)));
         assertEquals(a.requestId(),service.submit(a).id()); assertEquals(a.requestId(),service.submit(a).id());
-        verify(repository,times(2)).insertOnce(eq(a.requestId()),anyString());
+        verify(repository,times(2)).insertOnce(eq(a.requestId()),anyString(),isNull());
         verifyNoInteractions(emails);
     }
     @Test void sameReferenceCannotOverwriteDifferentApplication() throws Exception {
         PartnershipApplication a=PartnershipApplicationTest.valid();
         when(repository.findById(a.requestId())).thenReturn(Optional.of(stored(a)));
-        PartnershipApplication other=new PartnershipApplication(a.requestId(),"Another Name",a.company(),a.cityCountry(),a.phone(),a.email(),a.website(),a.answers(),a.investment(),a.partnerships(),a.whyBuyology(),"");
+        PartnershipApplication other=new PartnershipApplication(a.requestId(),"Another Name",a.company(),a.cityCountry(),a.phone(),a.email(),a.website(),a.answers(),a.investment(),a.partnerships(),a.whyBuyology(),"",null);
         assertThrows(ResponseStatusException.class,()->service.submit(other)); verifyNoInteractions(emails);
     }
     @Test void reasonIsSavedAndReturnedToDashboard() throws Exception {
         PartnershipApplication a=PartnershipApplicationTest.valid();
         when(repository.findById(a.requestId())).thenReturn(Optional.of(stored(a)));
         service.submit(a);
-        verify(repository).insertOnce(eq(a.requestId()),argThat(json->json.contains(a.whyBuyology())));
+        verify(repository).insertOnce(eq(a.requestId()),argThat(json->json.contains(a.whyBuyology())),isNull());
         when(repository.findAllByOrderByCreatedAtDesc(any())).thenReturn(new org.springframework.data.domain.PageImpl<>(List.of(stored(a))));
-        assertEquals(a.whyBuyology(),service.list(0).content().get(0).application().whyBuyology());
+        assertEquals(a.whyBuyology(),service.list(0,null).content().get(0).application().whyBuyology());
+    }
+    @Test void indiaSubmissionRecordsItsMarket() throws Exception {
+        PartnershipApplication a=PartnershipApplicationTest.application(PartnershipApplicationTest.answers(),List.of("STOCKIST"),"₹50–75 lakh",null,"","IN");
+        when(repository.findById(a.requestId())).thenReturn(Optional.of(stored(a)));
+        service.submit(a);
+        verify(repository).insertOnce(eq(a.requestId()),anyString(),eq("IN"));
+    }
+    @Test void listFiltersByPartnerSite() throws Exception {
+        org.springframework.data.domain.Page<PartnershipRequest> empty=org.springframework.data.domain.Page.empty();
+        when(repository.findAllByOrderByCreatedAtDesc(any())).thenReturn(empty);
+        when(repository.findAllByMarketIsNullOrderByCreatedAtDesc(any())).thenReturn(empty);
+        when(repository.findAllByMarketOrderByCreatedAtDesc(eq("IN"),any())).thenReturn(empty);
+        service.list(0,null); service.list(0,""); verify(repository,times(2)).findAllByOrderByCreatedAtDesc(any());
+        service.list(0,"MAIN"); verify(repository).findAllByMarketIsNullOrderByCreatedAtDesc(any());
+        service.list(0,"IN"); verify(repository).findAllByMarketOrderByCreatedAtDesc(eq("IN"),any());
+        assertThrows(ResponseStatusException.class,()->service.list(0,"AE"));
     }
     @Test void historicalApplicationWithoutReasonRemainsReadable() throws Exception {
         PartnershipRequest request=stored(PartnershipApplicationTest.valid());
@@ -49,7 +65,7 @@ class PartnershipRequestServiceTest {
         payload.remove("whyBuyology");
         ReflectionTestUtils.setField(request,"payload",mapper.writeValueAsString(payload));
         when(repository.findAllByOrderByCreatedAtDesc(any())).thenReturn(new org.springframework.data.domain.PageImpl<>(List.of(request)));
-        assertNull(service.list(0).content().get(0).application().whyBuyology());
+        assertNull(service.list(0,null).content().get(0).application().whyBuyology());
     }
     @Test void providerFailureRetainsSavedApplicationAndRetriesThenReportsFailure() throws Exception {
         PartnershipApplication a=PartnershipApplicationTest.valid(); PartnershipRequest request=stored(a);

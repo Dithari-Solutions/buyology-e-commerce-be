@@ -53,6 +53,7 @@ class WarrantyMigrationIT {
                 .dataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())
                 .baselineOnMigrate(true)
                 .baselineVersion("68")
+                .target("69")
                 .locations("classpath:db/migration")
                 .load();
     }

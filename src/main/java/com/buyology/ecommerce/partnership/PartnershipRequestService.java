@@ -26,14 +26,23 @@ public class PartnershipRequestService {
     public Receipt submit(PartnershipApplication application) {
         // A retry after a lost response must neither duplicate the request nor send a second email.
         String payload=encode(application);
-        repository.insertOnce(application.requestId(), payload);
+        repository.insertOnce(application.requestId(), payload, application.market());
         PartnershipRequest saved=repository.findById(application.requestId()).orElseThrow();
         if (!decode(saved.getPayload()).equals(application)) throw new ResponseStatusException(HttpStatus.CONFLICT, "This submission reference was already used. Reload the form to submit a new application.");
         return new Receipt(saved.getId());
     }
+    /**
+     * Requests from one partner site, newest first. market: null for every site, "MAIN" for
+     * business.buyology.online (no market in the form), or a site's market code such as "IN".
+     */
     @Transactional(readOnly=true)
-    public RequestPage list(int page) {
-        Page<PartnershipRequest> result=repository.findAllByOrderByCreatedAtDesc(PageRequest.of(Math.max(0,page),25));
+    public RequestPage list(int page, String market) {
+        Pageable pageable=PageRequest.of(Math.max(0,page),25);
+        Page<PartnershipRequest> result;
+        if (market == null || market.isBlank()) result=repository.findAllByOrderByCreatedAtDesc(pageable);
+        else if ("MAIN".equals(market)) result=repository.findAllByMarketIsNullOrderByCreatedAtDesc(pageable);
+        else if ("IN".equals(market)) result=repository.findAllByMarketOrderByCreatedAtDesc(market,pageable);
+        else throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Unknown partner market");
         return new RequestPage(result.getContent().stream().map(this::detail).toList(), result.getTotalElements(), result.getTotalPages(), result.getNumber());
     }
     @Transactional

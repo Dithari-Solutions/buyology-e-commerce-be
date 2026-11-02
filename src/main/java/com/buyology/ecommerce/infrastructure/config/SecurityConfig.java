@@ -233,6 +233,8 @@ public class SecurityConfig {
             // Carries the AI assistant widget. A separate site from the shop, and it stays.
             "https://v2.buyology.online",
             "https://business.buyology.online",
+            // The India partner site: the same partnership form, with investment in rupees.
+            "https://in-business.buyology.online",
             // The per-region storefronts: one subdomain per served market, plus the global
             // landing for visitors from countries we don't serve. Same first-party app,
             // different hosts — geo routing decides which one a visitor may use.
