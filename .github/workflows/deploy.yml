@@ -22,7 +22,12 @@ jobs:
 
   # ── Job 0: Run unit + Testcontainers integration tests ─────────────────────
   test:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: from November 2026 that label moves to Ubuntu 26.04 with Docker 29,
+    # which refuses the Docker API version Testcontainers 1.20.4 speaks (1.32; Docker 29 needs 1.44+).
+    # Every integration test then fails with "Previous attempts to find a Docker environment failed"
+    # (run 44775997196). Before moving to 26.04: upgrade Testcontainers, or pass -Dapi.version=1.44
+    # to the test JVM (JAVA_TOOL_OPTIONS), as the local Colima runs already do.
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -47,7 +52,7 @@ jobs:
     # looked like a successful run and changed nothing on the server, which is the worst possible
     # failure for a button whose whole purpose is applying a config change.
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # same image as the tests; see the note on the test job
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -89,7 +94,7 @@ jobs:
   deploy:
     needs: build-and-push
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # same image as the tests; see the note on the test job
     strategy:
       max-parallel: 1
       fail-fast: false
