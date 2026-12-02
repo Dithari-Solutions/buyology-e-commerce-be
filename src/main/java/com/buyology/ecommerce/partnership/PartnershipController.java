@@ -12,9 +12,17 @@ import java.util.UUID;
 @RestController
 public class PartnershipController {
     private final PartnershipRequestService service;
-    public PartnershipController(PartnershipRequestService service) { this.service=service; }
+    private final TurnstileVerifier turnstile;
+    public PartnershipController(PartnershipRequestService service, TurnstileVerifier turnstile) { this.service=service; this.turnstile=turnstile; }
     @PostMapping("/api/partnership/requests")
-    public ResponseEntity<ApiResponse<PartnershipRequestService.Receipt>> submit(@Valid @RequestBody PartnershipApplication application) {
+    public ResponseEntity<ApiResponse<PartnershipRequestService.Receipt>> submit(@Valid @RequestBody PartnershipApplication application,
+            @RequestHeader(value=TurnstileVerifier.HEADER, required=false) String turnstileToken) {
+        // A bot filled the hidden field. It gets exactly what a person gets, so it has nothing to learn
+        // and no reason to retry, and nothing is saved or emailed.
+        if (application.isHoneypotFilled()) {
+            return ApiResponse.created(new PartnershipRequestService.Receipt(application.requestId()),"Partnership request received");
+        }
+        turnstile.verify(turnstileToken);
         return ApiResponse.created(service.submit(application),"Partnership request received");
     }
     @GetMapping("/api/admin/partnership/requests")
@@ -31,5 +39,12 @@ public class PartnershipController {
     @PreAuthorize("hasRole('SUPERADMIN') or hasRole('CUSTOMER_SUPPORT') or @rbacPolicy.legacyAdmin()")
     public ResponseEntity<ApiResponse<PartnershipRequestService.Detail>> update(@PathVariable UUID id, @Valid @RequestBody StatusUpdate update) {
         return ApiResponse.success(service.update(id,update.status(),update.adminNotes()),"Partnership request updated");
+    }
+    /** Erases an application for good, for example when the applicant asks. Super admins only: it cannot be undone. */
+    @DeleteMapping("/api/admin/partnership/requests/{id}")
+    @PreAuthorize("hasRole('SUPERADMIN')")
+    public ResponseEntity<ApiResponse<Void>> delete(@PathVariable UUID id) {
+        service.delete(id);
+        return ApiResponse.success(null,"Partnership request deleted");
     }
 }

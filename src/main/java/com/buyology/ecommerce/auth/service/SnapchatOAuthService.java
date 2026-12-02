@@ -22,6 +22,7 @@ import org.springframework.web.client.RestTemplate;
 import com.buyology.ecommerce.auth.domain.AuthCredentials;
 import com.buyology.ecommerce.auth.dto.SnapchatOAuthRequest;
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
+import com.buyology.ecommerce.common.exception.ErrorReference;
 import com.buyology.ecommerce.infrastructure.config.SnapchatProperties;
 import com.buyology.ecommerce.user.domain.Users;
 import com.buyology.ecommerce.user.repository.UserRepository;
@@ -147,8 +148,9 @@ public class SnapchatOAuthService {
             Map<String, Object> body = resp.getBody() == null ? Map.of() : resp.getBody();
             return body;
         } catch (HttpClientErrorException e) {
-            log.error("Snapchat token exchange failed: {}", e.getResponseBodyAsString());
-            throw new IllegalArgumentException("Snapchat OAuth failed: " + e.getResponseBodyAsString());
+            String reference = ErrorReference.next();
+            log.error("Snapchat token exchange failed [ref {}]: {}", reference, e.getResponseBodyAsString());
+            throw new IllegalArgumentException("Snapchat sign-in failed. Reference: " + reference);
         }
     }
 

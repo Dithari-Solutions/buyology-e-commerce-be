@@ -4,6 +4,7 @@ import com.buyology.ecommerce.order.domain.Order;
 import com.buyology.ecommerce.order.domain.OrderItem;
 import com.buyology.ecommerce.order.repository.OrderItemRepository;
 import com.buyology.ecommerce.product.repository.ProductRepository;
+import com.buyology.ecommerce.store.repository.StoreProductRepository;
 import com.buyology.ecommerce.store.repository.StoreProductVariantRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,13 +30,16 @@ public class StockReservationService {
     private final OrderItemRepository orderItemRepo;
     private final StoreProductVariantRepository variantRepo;
     private final ProductRepository productRepo;
+    private final StoreProductRepository storeProductRepo;
 
     public StockReservationService(OrderItemRepository orderItemRepo,
                                    StoreProductVariantRepository variantRepo,
-                                   ProductRepository productRepo) {
+                                   ProductRepository productRepo,
+                                   StoreProductRepository storeProductRepo) {
         this.orderItemRepo = orderItemRepo;
         this.variantRepo = variantRepo;
         this.productRepo = productRepo;
+        this.storeProductRepo = storeProductRepo;
     }
 
     /**
@@ -92,6 +96,13 @@ public class StockReservationService {
                 continue;
             }
 
+            // A line that took its units from a distributor's store's own count (V84) gives them back
+            // there, and only there: it never took anything from the product-wide counts below.
+            if (item.isStoreStockTaken()) {
+                giveBackToStore(order, item, qty);
+                continue;
+            }
+
             // Real inventory. Only variant lines ever had any — this mirrors the condition in
             // OrderService.createOrder that took it.
             if (item.getVariantId() != null && item.getStoreId() != null) {
@@ -141,5 +152,58 @@ public class StockReservationService {
         order.setStockRestoredAt(Instant.now());
         log.info("[STOCK] Order {}: returned stock for {} variant line(s)", order.getId(), variantLines);
         return true;
+    }
+
+    /**
+     * Puts a returned order's units back into the distributor store they came from, once the goods are
+     * physically back (a refund request marked received).
+     *
+     * <p>Only lines that took the store's own count (V84) are returned. A Dithari order is never restocked
+     * here, so Dithari's stores keep exactly the behaviour they had: a refunded order's units were not put
+     * back before and are not now. Exactly once per order through the same {@code stockRestoredAt} stamp
+     * the cancellation release uses (a delivered order never had it set), so a second refund request for the
+     * same order, a retry or two staff members pressing "received" together return nothing twice. REQUIRED,
+     * for the reason {@link #releaseForOrder} gives.
+     *
+     * @param order the MANAGED order entity
+     * @return true when units were returned
+     */
+    @Transactional
+    public boolean returnToStoreStock(Order order) {
+        if (order == null || order.getId() == null || order.getStockRestoredAt() != null) {
+            return false;
+        }
+        var items = orderItemRepo.findAllByOrderId(order.getId()).stream()
+                .filter(OrderItem::isStoreStockTaken)
+                .sorted(java.util.Comparator.comparing(
+                        i -> i.getVariantId() == null ? "" : i.getVariantId().toString()))
+                .toList();
+        if (items.isEmpty()) {
+            return false;   // nothing came from a store's own count: a Dithari order, left as it always was
+        }
+        for (OrderItem item : items) {
+            int qty = item.getQuantity() == null ? 0 : item.getQuantity();
+            if (qty > 0) {
+                giveBackToStore(order, item, qty);
+            }
+        }
+        order.setStockRestoredAt(Instant.now());
+        log.info("[STOCK] Order {}: returned {} line(s) to the distributor store's own stock", order.getId(), items.size());
+        return true;
+    }
+
+    /** The mirror of OrderService.takeStoreStock: the per-store variant row, or the listing's own count. */
+    private void giveBackToStore(Order order, OrderItem item, int qty) {
+        if (item.getStoreId() == null || item.getProductId() == null) {
+            return;
+        }
+        int restored = item.getVariantId() != null
+                ? variantRepo.incrementStock(item.getStoreId(), item.getProductId(), item.getVariantId(), qty)
+                : storeProductRepo.returnStoreStock(item.getStoreId(), item.getProductId(), qty);
+        if (restored != 1) {
+            log.error("[STOCK] Order {}: could not return {} unit(s) to the own stock of store {} / product {} / "
+                            + "variant {}: the listing no longer keeps one. Restock by hand.",
+                    order.getId(), qty, item.getStoreId(), item.getProductId(), item.getVariantId());
+        }
     }
 }

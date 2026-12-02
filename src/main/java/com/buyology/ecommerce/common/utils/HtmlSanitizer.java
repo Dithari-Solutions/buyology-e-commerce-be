@@ -5,10 +5,14 @@ import org.jsoup.parser.Parser;
 import org.jsoup.safety.Safelist;
 
 /**
- * Stored-XSS defense for user-generated free text (chat messages, reviews, questions,
- * ratings, supplier/product copy). These fields are plain text, never rich HTML, so we
- * strip ALL markup and return the decoded plain-text content. Applying this on the write
- * path means a malicious payload can never reach a consumer that renders it as HTML.
+ * Cleans user-generated free text (chat messages, reviews, questions, ratings, supplier/product
+ * copy) on the write path. These fields are plain text, never rich HTML, so we strip ALL markup
+ * and keep the decoded plain-text content.
+ *
+ * <p>The result is plain text, not safe HTML. Decoding is the last step, so a payload that arrives
+ * encoded comes out live: {@code &lt;b&gt;} is stored as {@code <b>}. That is what keeps "Tom &amp;
+ * Jerry" readable everywhere, and it means this is no substitute for escaping: anything rendering
+ * this text as HTML must escape it at that point, as {@code EmailService} does.
  */
 public final class HtmlSanitizer {
 
@@ -17,8 +21,8 @@ public final class HtmlSanitizer {
 
     /**
      * Removes every HTML tag/attribute and returns the plain-text content with entities
-     * decoded back to their literal characters. Null-safe; preserves leading/trailing
-     * whitespace semantics of the caller (does not trim).
+     * decoded back to their literal characters, which can include angle brackets. Null-safe;
+     * preserves leading/trailing whitespace semantics of the caller (does not trim).
      */
     public static String stripHtml(String input) {
         if (input == null || input.isEmpty()) {

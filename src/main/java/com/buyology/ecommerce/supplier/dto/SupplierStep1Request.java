@@ -5,15 +5,27 @@ import com.buyology.ecommerce.supplier.domain.SupplierApplication.SellerType;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 
 public class SupplierStep1Request {
 
+    /**
+     * A name may not open with = + or @ (after any spaces, which the update trims away), or with a tab or
+     * carriage return. The business name, or the full
+     * name when there is none, becomes the supplier's name in the super admin's CSV export, where a
+     * leading = is a live formula. The export neutralises it as well; this keeps it out of the data.
+     */
+    public static final String NOT_A_FORMULA = "(?s)(?![\\t\\r])(?!\\s*[=+@]).*";
+    public static final String NOT_A_FORMULA_MESSAGE = "must not start with =, + or @";
+
     @NotBlank
     @Size(max = 200)
+    @Pattern(regexp = NOT_A_FORMULA, message = NOT_A_FORMULA_MESSAGE)
     private String fullName;
 
     @Size(max = 255)
+    @Pattern(regexp = NOT_A_FORMULA, message = NOT_A_FORMULA_MESSAGE)
     private String businessName;
 
     @NotNull

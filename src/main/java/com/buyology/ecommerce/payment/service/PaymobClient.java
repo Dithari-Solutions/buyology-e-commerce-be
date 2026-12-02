@@ -150,10 +150,12 @@ public class PaymobClient {
      */
     public JsonNode getTransaction(String secretKey, String apiKey, String baseUrl,
                                    String paymobTransactionId) {
-        String url = baseUrl + "/api/acceptance/transactions/" + paymobTransactionId;
+        // The id as a URI variable, so the uri tag of the client metrics stays one value rather than
+        // a new one per transaction, which would also use up the tag limit for every other call.
+        String url = baseUrl + "/api/acceptance/transactions/{transactionId}";
         try {
             // Same credential style the refund call uses, so if refunds work this does too.
-            return get(url, "Token " + secretKey);
+            return get(url, "Token " + secretKey, paymobTransactionId);
         } catch (RuntimeException secretKeyFailure) {
             if (apiKey == null || apiKey.isBlank()) throw secretKeyFailure;
             // Paymob's older acceptance endpoints want a short-lived auth token minted from the
@@ -169,7 +171,7 @@ public class PaymobClient {
             if (token == null || token.isBlank()) {
                 throw secretKeyFailure;
             }
-            return get(url, "Bearer " + token);
+            return get(url, "Bearer " + token, paymobTransactionId);
         }
     }
 
@@ -268,24 +270,25 @@ public class PaymobClient {
     // Internal helper
     // -------------------------------------------------------------------------
 
-    private JsonNode get(String url, String authHeader) {
+    private JsonNode get(String url, String authHeader, Object... uriVariables) {
         try {
             HttpHeaders headers = new HttpHeaders();
             if (authHeader != null) {
                 headers.set(HttpHeaders.AUTHORIZATION, authHeader);
             }
             ResponseEntity<String> response = restTemplate.exchange(
-                    url, HttpMethod.GET, new HttpEntity<>(headers), String.class);
+                    url, HttpMethod.GET, new HttpEntity<>(headers), String.class, uriVariables);
             return objectMapper.readTree(response.getBody());
         } catch (org.springframework.web.client.HttpStatusCodeException e) {
             String responseBody = e.getResponseBodyAsString();
-            log.error("[PAYMOB] {} from {} — body={}", e.getStatusCode(), url, responseBody);
+            log.error("[PAYMOB] {} from {} {} — body={}", e.getStatusCode(), url,
+                    java.util.Arrays.toString(uriVariables), responseBody);
             throw new com.buyology.ecommerce.payment.exception.PaymentGatewayException(
                     "Payment provider rejected the request (" + e.getStatusCode() + "): "
                             + (responseBody == null || responseBody.isBlank() ? e.getMessage() : responseBody),
                     e);
         } catch (Exception e) {
-            log.error("[PAYMOB] Call to {} failed", url, e);
+            log.error("[PAYMOB] Call to {} {} failed", url, java.util.Arrays.toString(uriVariables), e);
             throw new com.buyology.ecommerce.payment.exception.PaymentGatewayException(
                     "Could not reach the payment provider: " + e.getMessage(), e);
         }
@@ -313,7 +316,8 @@ public class PaymobClient {
         } catch (org.springframework.web.client.HttpStatusCodeException e) {
             // A non-2xx from Paymob (bad secret key, wrong integration id, unsupported
             // currency, malformed billing, etc.). The response body carries the real reason —
-            // log it in full and propagate a trimmed version so it's diagnosable client-side.
+            // log it in full and keep it on the exception for staff. Shoppers never see it:
+            // GlobalExceptionHandler answers them with a reference instead.
             String responseBody = e.getResponseBodyAsString();
             if (notFoundIsAnswer && e.getStatusCode().value() == 404) {
                 log.debug("[PAYMOB] 404 from {} — body={}", url, responseBody);

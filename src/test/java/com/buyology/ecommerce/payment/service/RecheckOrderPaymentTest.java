@@ -637,12 +637,15 @@ class RecheckOrderPaymentTest {
         mac.init(new javax.crypto.spec.SecretKeySpec("test-hmac-secret".getBytes(java.nio.charset.StandardCharsets.UTF_8),"HmacSHA512"));
         String signature = java.util.HexFormat.of().formatHex(mac.doFinal(PaymobHmacValidator.buildConcatString(reply).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         var ledger = firstOfType(com.buyology.ecommerce.payment.repository.ProcessedWebhookEventRepository.class);
+        when(ledger.claim(any(),any(),any())).thenReturn(1);
         service.handleWebhook(reply.toString(),signature);
-        verify(ledger,never()).saveAndFlush(any());
+        verify(ledger,never()).claim(any(),any(),any());
         PaymentTransaction tx = attempt(PaymentMethodType.CARD,PAYMOB_ORDER,Instant.now());
         when(txRepo.findByPaymobOrderId(PAYMOB_ORDER)).thenReturn(Optional.of(tx));
+        // Paymob's own record is what settles it. The provider above carries only the HMAC secret.
+        when(paymob.getTransaction(any(),any(),any(),eq("36914143"))).thenReturn(reply);
         service.handleWebhook(reply.toString(),signature);
-        verify(ledger,times(1)).saveAndFlush(any());
+        verify(ledger,times(1)).claim(any(),any(),any());
         assertEquals(PaymentStatus.SUCCESS,tx.getStatus());
         assertEquals(1,publishedSuccesses());
     }

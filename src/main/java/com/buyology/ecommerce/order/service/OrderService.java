@@ -96,7 +96,19 @@ public class OrderService {
     // Delivery pricing lives in DeliveryFeePolicy — the cart reads the same bean, so the fee quoted
     // while shopping cannot drift from the fee charged at checkout.
     private static final String BASE_CURRENCY = "AED";
-    private static final String STOREFRONT_URL = "https://buyology.online";
+
+    /**
+     * The store the order emails link to: app.web-base-url (WEB_BASE_URL), as every other email. It was a
+     * constant, https://buyology.online, so "Track your order" ignored the setting.
+     */
+    @org.springframework.beans.factory.annotation.Value("${app.web-base-url:https://buyology.online}")
+    private String storefrontUrl = "https://buyology.online";
+
+    /** {@link #storefrontUrl} without a trailing slash, or the old address when the setting is blank. */
+    private String storefrontBase() {
+        String base = storefrontUrl == null || storefrontUrl.isBlank() ? "https://buyology.online" : storefrontUrl.trim();
+        return base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
+    }
 
     private final OrderRepository orderRepo;
     private final OrderTrackingEventRepository trackingRepo;
@@ -334,6 +346,11 @@ public class OrderService {
             throw new IllegalArgumentException("Cart does not belong to the authenticated user");
         }
 
+        // After the ownership check, so nobody can hold a stranger's cart, and before anything reads
+        // the cart's state. A double-click on Place Order waits here, then finds the order the first
+        // click made and reuses it, instead of racing it to a second one. See CartRowLock.
+        cartRepo.lockForEdit(cart);
+
         if (cart.getStatus() != Cart.CartStatus.CHECKED_OUT) {
             throw new IllegalStateException(
                     "Cart must be in CHECKED_OUT status to create an order. Current status: " + cart.getStatus());
@@ -361,12 +378,16 @@ public class OrderService {
         }
 
         // Only the lines the shopper has ticked become the order. Unticked lines stay in the cart
-        // untouched: not priced, not stock-decremented, not shipped, not charged. cart.totalPrice
-        // is already the selected subtotal (CartService.recalculateCartTotal), so the pricing and
-        // the free-shipping threshold below read the same basis as this list.
+        // untouched: not priced, not stock-decremented, not shipped, not charged.
         List<CartItem> cartItems = cartItemRepo.findByCartIdAndSelectedTrue(cart.getId());
         if (cartItems.isEmpty()) {
             throw new IllegalStateException("Cannot create an order: no items are selected for checkout");
+        }
+
+        // Before re-pricing, because re-pricing rewrites cart.totalPrice from the lines and would hide
+        // the disagreement this has to see. See reconcileStoredTotal.
+        if (phase == CapturePhase.BEFORE_CAPTURE) {
+            reconcileStoredTotal(cart, cartItems);
         }
 
         // The price the basket is SHOWING has to be the price we charge — and this has to happen HERE,
@@ -379,7 +400,7 @@ public class OrderService {
         // windows and a checkout that got DEARER is refused instead of silently billed.
         //
         // Above the reuse decision, not below it, and that placement IS the fix. Everything after this
-        // point reads the basket's prices: resolveFulfilment puts cart.getTotalPrice() through the
+        // point reads the basket's prices: resolveFulfilment puts the subtotal through the
         // free-delivery threshold, and CheckoutIdentity compares prior.getSubtotal() and each line's
         // unitPrice against the cart's. Run afterwards, the guard was unreachable on the one path that
         // needed it most — a second createOrder for a cart whose sale has since ended matched a prior
@@ -394,6 +415,12 @@ public class OrderService {
         // AFTER_CAPTURE it does none of that and returns, because all three of those actions are
         // wrong once the money is taken — see CapturePhase.
         repriceForCheckout(cart, cartItems, phase);
+
+        // The order is priced from the same lines it copies, never from the stored total. That total
+        // is a cached sum, and it used to be taken as the subtotal here while the real lines were
+        // copied beside it with no comparison: two racing edits left it at 10 over a 20,000 laptop,
+        // the customer paid 35 and the laptop shipped. Everything below reads this one figure.
+        BigDecimal subtotal = CartLinePricing.subtotalOf(cartItems);
 
         // Fulfilment follows the server-priced cart's market. A browsing preference can be
         // stale (or changed on another device after capture); it must not relocate the goods.
@@ -410,7 +437,7 @@ public class OrderService {
         // Resolve the CURRENT checkout completely — method after the EXPRESS downgrade, the fee
         // that method actually costs, and where the goods go — before deciding anything about
         // prior orders. The reuse decision needs the resolved values, not the request's.
-        FulfilmentPlan plan = resolveFulfilment(userId, req, cart, cartItems, profile, marketCountry);
+        FulfilmentPlan plan = resolveFulfilment(userId, req, cart, cartItems, profile, marketCountry, subtotal);
 
         // What the order will be stamped with; also inputs to the reuse decision.
         String currency = cart.getCurrency();
@@ -433,7 +460,7 @@ public class OrderService {
         Order reusable = null;
         for (Order prior : priorOrders) {
             if (reusable == null && CheckoutIdentity.isSameCheckout(
-                    prior, cart, cartItems, req, plan, currency, orderCountryCode, paymentMethod)) {
+                    prior, subtotal, cartItems, req, plan, currency, orderCountryCode, paymentMethod)) {
                 reusable = prior;
             } else {
                 supersedeStaleOrder(prior, cart.getId());
@@ -484,18 +511,16 @@ public class OrderService {
 
         transitionTo(order, OrderStatus.PENDING_PAYMENT);
 
-        // Pricing. The subtotal is the cart's own total, which repriceForCheckout has already brought
-        // in line with the live discount windows — see the call above resolveFulfilment.
-        BigDecimal subtotal = cart.getTotalPrice();
+        // Pricing, from the subtotal of the lines — see where it is computed, above resolveFulfilment.
         BigDecimal discount = BigDecimal.ZERO;
         UUID appliedPromoId = null;
 
         if (req.getCouponCode() != null && !req.getCouponCode().isBlank()) {
-            List<UUID> productIds = cartItems.stream()
-                    .map(ci -> ci.getProduct().getId())
-                    .collect(java.util.stream.Collectors.toList());
-            ValidatePromoCodeResponse promoResult = promoCodeService.validateAndCalculate(
-                    req.getCouponCode(), userId, subtotal, productIds);
+            List<PromoCodeService.PromoLine> promoLines = cartItems.stream()
+                    .map(ci -> new PromoCodeService.PromoLine(ci.getProduct().getId(), ci.getTotalPrice()))
+                    .toList();
+            ValidatePromoCodeResponse promoResult = promoCodeService.validateForOrder(
+                    req.getCouponCode(), userId, subtotal, currency, promoLines);
             if (promoResult.isValid()) {
                 discount = promoResult.getDiscountAmount();
                 appliedPromoId = promoResult.getPromoCodeId();
@@ -592,11 +617,17 @@ public class OrderService {
 
         // Convert cart items to order items, decrementing store inventory atomically.
         for (CartItem cartItem : cartItems) {
+            // A distributor's region-store listing keeps its OWN count (V84) and sells only the units in that
+            // store: the line takes them there (a variant line from its per-store variant row) and never
+            // touches the product-wide counts below, which are Dithari's and are refreshed from ERPNext.
+            // Every Dithari listing has no own count, so storeStock is false and nothing below changes for it.
+            boolean storeStock = takeStoreStock(cartItem);
+
             // Decrement stock atomically and guard against overselling. Stock lives on
             // StoreProductVariant only — items without a variant have no stock to track,
             // so they are skipped (StoreProduct has no stock column). This runs inside the
             // surrounding @Transactional boundary so a failed guard rolls back the order.
-            if (cartItem.getVariant() != null && cartItem.getStoreId() != null) {
+            if (!storeStock && cartItem.getVariant() != null && cartItem.getStoreId() != null) {
                 int updated = storeProductVariantRepo.decrementStock(
                         cartItem.getStoreId(),
                         cartItem.getProduct().getId(),
@@ -659,7 +690,7 @@ public class OrderService {
             //
             // Enforced for PRE_ORDER products too, unlike the legacy guard below — see
             // ProductRepository.takeAvailableQuantity for why.
-            if (orderedProduct.tracksAvailableQuantity()) {
+            if (!storeStock && orderedProduct.tracksAvailableQuantity()) {
                 int taken = productRepository.takeAvailableQuantity(
                         orderedProduct.getId(), cartItem.getQuantity());
                 if (taken != 1) {
@@ -676,7 +707,7 @@ public class OrderService {
                 productRepository.markOutOfStockIfAvailableDepleted(orderedProduct.getId());
             }
 
-            boolean tracksStock = orderedProduct.getStockQuantity() != null
+            boolean tracksStock = !storeStock && orderedProduct.getStockQuantity() != null
                     && orderedProduct.getAvailabilityStatus() != Product.AvailabilityStatus.PRE_ORDER;
 
             if (tracksStock && enforceProductStock) {
@@ -689,7 +720,7 @@ public class OrderService {
                             cartItem.getQuantity(),
                             orderedProduct.getStockQuantity());
                 }
-            } else if (orderedProduct.getStockQuantity() != null) {
+            } else if (!storeStock && orderedProduct.getStockQuantity() != null) {
                 // The historical behaviour: count down, floor at zero, never refuse. Kept so the
                 // urgency message keeps working while the guard is off.
                 //
@@ -728,6 +759,7 @@ public class OrderService {
             item.setOriginalUnitPrice(cartItem.getOriginalUnitPrice());
             item.setTotalPrice(cartItem.getTotalPrice());
             item.setSupplierId(cartItem.getProduct().getSupplierId());
+            item.setStoreStockTaken(storeStock);
             order.getItems().add(item);
         }
 
@@ -758,6 +790,42 @@ public class OrderService {
         }
 
         return toOrderResponse(order);
+    }
+
+    /**
+     * Takes a line's units from the store's OWN count when its listing keeps one (a distributor's region
+     * store, V84), and refuses the order when they are not there.
+     *
+     * <p>The listing's mode is read from the row, not from a loaded entity, and the take is a conditional
+     * statement like every other stock take here, so two orders racing for the last unit cannot both pass. A
+     * variant line takes from its per-store variant row (already the store's own) and a variant-less line
+     * from {@code store_products.stock_on_hand}; neither touches the product-wide counts, which belong to
+     * Dithari's own stores.
+     *
+     * @return true when the units were taken from the store's own count; false when the listing keeps none
+     *         (every Dithari listing), which leaves the line to the product-wide path exactly as before
+     */
+    private boolean takeStoreStock(CartItem cartItem) {
+        if (cartItem.getStoreId() == null || cartItem.getProduct() == null) {
+            return false;
+        }
+        UUID storeId = cartItem.getStoreId();
+        UUID productId = cartItem.getProduct().getId();
+        java.util.Optional<Integer> own = storeProductRepo.findStockOnHand(storeId, productId);
+        if (own.isEmpty()) {
+            return false;
+        }
+        int qty = cartItem.getQuantity();
+        int taken = cartItem.getVariant() != null
+                ? storeProductVariantRepo.decrementStock(storeId, productId, cartItem.getVariant().getId(), qty)
+                : storeProductRepo.takeStoreStock(storeId, productId, qty);
+        if (taken != 1) {
+            // Same exception as every other stock refusal: the customer message names the number, and the
+            // cart-first webhook path catches it so a captured payment is not lost.
+            throw new InsufficientStockException(productId, cartItem.getProduct().getSku(), qty,
+                    cartItem.getVariant() != null ? null : own.get());
+        }
+        return true;
     }
 
     /**
@@ -829,7 +897,7 @@ public class OrderService {
      */
     private FulfilmentPlan resolveFulfilment(UUID userId, CreateOrderRequest req, Cart cart,
                                              List<CartItem> cartItems, UserProfiles profile,
-                                             String marketCountry) {
+                                             String marketCountry, BigDecimal subtotal) {
         if (req.getDeliveryMethod() == DeliveryMethod.PICKUP) {
             // ── Store pickup: customer collects from a chosen branch; no address, no shipping ──
             if (req.getPickupStoreId() == null) {
@@ -902,7 +970,7 @@ public class OrderService {
             method = resolveDeliveryMethod(cartItems, address);
         }
         BigDecimal shippingFee = calculateShippingFee(
-                cart.getTotalPrice(), cart.getCurrency(), method, address.getCountry());
+                subtotal, cart.getCurrency(), method, address.getCountry());
 
         return new FulfilmentPlan(method, shippingFee, estimateDeliveryTime(method),
                 null, null, null, address.getId(), address, address.getCountry());
@@ -938,6 +1006,41 @@ public class OrderService {
     }
 
     /**
+     * Compares the stored total with the lines it is meant to be the sum of, BEFORE the money is
+     * captured.
+     *
+     * <p>They should never differ, and since every cart write takes the cart's row lock they no longer
+     * can from here on. This is for what was already stored, and for a replica still on the previous
+     * image during a deploy.
+     *
+     * <p>The two directions are handled the way {@link CheckoutRepricing} handles a price move, and for
+     * the same reasons. A total BELOW the lines is a figure the customer may have been shown, so
+     * carrying on means charging more than the screen said: it is refused with the same 409 as a price
+     * rise, and the basket corrects its own total on the next read, so the customer reloads and places
+     * the order once. A total ABOVE the lines is corrected and charged at the lines, because nobody
+     * should be stopped to be told they are paying less.
+     *
+     * <p>After capture it does not run at all. {@code createOrder} still prices from the lines, so a
+     * payment that does not cover them is flagged as an underpayment for a human, and nothing here may
+     * refuse: see {@link CapturePhase}.
+     */
+    private void reconcileStoredTotal(Cart cart, List<CartItem> cartItems) {
+        BigDecimal stored = cart.getTotalPrice() == null ? BigDecimal.ZERO : cart.getTotalPrice();
+        BigDecimal lines = CartLinePricing.subtotalOf(cartItems);
+        int comparison = stored.compareTo(lines);
+        if (comparison == 0) {
+            return;
+        }
+        log.warn("[ORDER] createOrder: cart {} stores a total of {} but its selected lines add up to {}",
+                cart.getId(), stored, lines);
+        if (comparison < 0) {
+            throw new CartPriceChangedException(null, null, stored, lines);
+        }
+        cart.setTotalPrice(lines);
+        cartRepo.save(cart);
+    }
+
+    /**
      * Brings the selected lines up to their live prices and, BEFORE the money is captured, refuses a
      * basket that got DEARER.
      *
@@ -950,15 +1053,13 @@ public class OrderService {
      * <p>Variant lines are re-priced here too, and were the one kind that could never move — they used
      * to be skipped because they were priced from the variant row instead of the listing. Every line
      * is now priced from its parent listing (see {@link com.buyology.ecommerce.cart.service.CartLinePricing}
-     * for why a variantId must not decide a price), so there is nothing left to exempt. A line whose
-     * LISTING has vanished or been switched off is still skipped, and is refused by the stock guards
-     * below, which resolve the listing again and fail: that is an availability problem and must not be
-     * answered with a 409 about money.
+     * for why a variantId must not decide a price), so there is nothing left to exempt. A line that
+     * has stopped being on sale is refused first, by {@link #refuseLinesOffSale}, with a message about
+     * availability: that is not a change of price and must not be answered as one.
      *
      * <p>Writing the corrected prices back to the CART, not just to the order, is deliberate: the
-     * cart's own total is what the subtotal, the free-delivery threshold and the reuse check all read
-     * a few lines later, and leaving them to work from the stale figures is how the three end up
-     * disagreeing inside one response.
+     * lines are what the subtotal, the free-delivery threshold and the reuse check all read a few
+     * lines later, and the basket must show the customer the same figures on their next read.
      *
      * <p><b>{@link CapturePhase#AFTER_CAPTURE} it does nothing at all, and returns.</b> Not a
      * shortcut — every one of the three things it does above is wrong once the money is taken:
@@ -993,9 +1094,12 @@ public class OrderService {
             return;
         }
 
+        CartLinePricing.Basket basket = CartLinePricing.liveListings(storeProductRepo, cartItems);
+        refuseLinesOffSale(cartItems, basket);
+
         // One instant for the whole order, so two lines cannot be judged against different clocks.
         Instant now = Instant.now();
-        CheckoutRepricing.Outcome outcome = quotedVersusLive(cartItems, now);
+        CheckoutRepricing.Outcome outcome = quotedVersusLive(cartItems, basket, now);
         if (!outcome.anythingMoved()) {
             return;
         }
@@ -1034,6 +1138,40 @@ public class OrderService {
     }
 
     /**
+     * Refuses a basket holding a line that is no longer on sale to consumers: switched off, removed,
+     * quote-only, or priced at nothing.
+     *
+     * <p>Add-to-cart refuses these too, but a line can already be sitting in a basket when its listing
+     * changes. It used to be said here that the stock guards would stop such a line, but those only
+     * look at variant lines, so every other one went through at the price it was stamped with. The
+     * message names the item, because the basket does not mark it and the shopper has to find it.
+     *
+     * <p>A line with no store predates stores being stamped on lines. There is no listing to judge it
+     * by, and an old basket must not start failing over that.
+     */
+    private void refuseLinesOffSale(List<CartItem> cartItems, CartLinePricing.Basket basket) {
+        for (CartItem line : cartItems) {
+            if (line.getStoreId() == null) {
+                continue;
+            }
+            StoreProduct listing = basket.listingFor(line);
+            if (listing == null || !listing.isOnConsumerSale() || productGone(line.getProduct())) {
+                UUID productId = line.getProduct().getId();
+                String name = resolveEnglishProductNamesById(List.of(productId))
+                        .getOrDefault(productId, line.getProduct().getSku());
+                log.info("[ORDER] createOrder: refusing cart {}: line {} (product {}) is no longer on sale",
+                        line.getCart() == null ? null : line.getCart().getId(), line.getId(), productId);
+                throw new IllegalStateException("\"" + name + "\" is no longer available to buy. Please "
+                        + "remove it from your basket and place your order again.");
+            }
+        }
+    }
+
+    private static boolean productGone(Product product) {
+        return "DELETED".equals(product.getStatus()) || product.getDeletedAt() != null;
+    }
+
+    /**
      * What the basket was quoted at, and what the same lines price at right now.
      *
      * <p>Read-only on purpose, and shared by both callers for exactly that reason: the pre-capture
@@ -1046,7 +1184,11 @@ public class OrderService {
      * @param now one instant for the whole basket, so two lines cannot straddle the second a sale ends
      */
     private CheckoutRepricing.Outcome quotedVersusLive(List<CartItem> cartItems, Instant now) {
-        CartLinePricing.Basket basket = CartLinePricing.liveListings(storeProductRepo, cartItems);
+        return quotedVersusLive(cartItems, CartLinePricing.liveListings(storeProductRepo, cartItems), now);
+    }
+
+    private CheckoutRepricing.Outcome quotedVersusLive(List<CartItem> cartItems,
+                                                       CartLinePricing.Basket basket, Instant now) {
         List<CheckoutRepricing.Line> lines = new ArrayList<>(cartItems.size());
         for (CartItem item : cartItems) {
             CartLinePricing.Priced live = basket.priceFor(item, now);
@@ -1079,10 +1221,11 @@ public class OrderService {
 
         StoreProduct storeProduct = storeProductRepo
                 .findByStore_IdAndProduct_IdAndIsActiveTrue(req.getStoreId(), req.getProductId())
+                .filter(StoreProduct::isOnConsumerSale)
                 .orElseThrow(() -> new IllegalArgumentException("Product is not available in the selected store"));
 
         Product product = storeProduct.getProduct();
-        if (product == null || "DELETED".equals(product.getStatus())) {
+        if (product == null || productGone(product)) {
             throw new IllegalArgumentException("Product not found");
         }
 
@@ -1179,8 +1322,15 @@ public class OrderService {
         // resumes CHECKED_OUT carts, never ABANDONED ones — which would otherwise
         // merge this single-product checkout into their real shopping cart on a
         // failed/abandoned payment. It's still cleared by cartId on payment success.
-        cart.setStatus(Cart.CartStatus.ABANDONED);
-        cartRepo.save(cart);
+        //
+        // Read again rather than written through the reference above. A cash order has already cleared
+        // this cart: that bulk delete detaches everything in the session and the cart is saved through
+        // a merged copy, so the instance held here carries the old version and writing it would be
+        // refused as a conflict, failing a Buy Now that had already succeeded.
+        cartRepo.findById(cart.getId()).ifPresent(spent -> {
+            spent.setStatus(Cart.CartStatus.ABANDONED);
+            cartRepo.save(spent);
+        });
 
         return response;
     }
@@ -1226,6 +1376,7 @@ public class OrderService {
 
             // Webhooks, manual recovery and both scheduler replicas may race. Re-read the
             // order under a lock before deciding whether its paid effects have already run.
+            lockCartOf(order);
             entityManager.refresh(order, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
 
             var classification = com.buyology.ecommerce.payment.service.PaymentAnomalyService.classify(
@@ -1263,7 +1414,10 @@ public class OrderService {
             // Path 2 — cart-first flow
             log.info("[ORDER] Cart-first flow: cartId={}", tx.getCartId());
             Cart cart = cartRepo.findById(tx.getCartId()).orElse(null);
-            
+            if (cart != null) {
+                cartRepo.lockForEdit(cart);
+            }
+
             // If already cleared, the cart items list will be empty
             if (cart == null || cart.getStatus() == Cart.CartStatus.ABANDONED) {
                 log.info("[ORDER] Cart {} already processed or ABANDONED.", tx.getCartId());
@@ -1528,15 +1682,26 @@ public class OrderService {
     /**
      * Defense-in-depth amount reconciliation: confirm the amount actually paid (the
      * HMAC-verified transaction) covers the order's authoritative server-side total,
-     * net of any B2B credit already applied. Compares in the transaction's currency
-     * with a 1% tolerance for rounding / FX drift. Fails OPEN on a computation error
-     * (logged) so a transient FX glitch never strands a legitimate payment.
+     * net of any B2B credit already applied. See {@link com.buyology.ecommerce.payment.service.PaidAmountPolicy}.
      */
-    /** Delegates to the extracted policy so the classification is testable. Behaviour unchanged. */
     private boolean isPaidAmountSufficient(Order order, PaymentTransaction tx) {
         return paidAmountPolicy.covers(order, tx);
     }
 
+
+    /**
+     * Takes the row lock of the cart an order came from, for a caller about to lock that order.
+     *
+     * <p>Settling an order ends by clearing its cart. Checkout runs the other way round, holding the
+     * cart while it supersedes the order standing on it, so taking the order first would have the two
+     * waiting on each other. The cart always comes first: see {@code CartRowLock}. A shopper's own
+     * cart request can wait behind a settlement as a result; only that shopper, and only briefly.
+     */
+    private void lockCartOf(Order order) {
+        if (order.getCartId() != null) {
+            cartRepo.findById(order.getCartId()).ifPresent(cartRepo::lockForEdit);
+        }
+    }
 
     /**
      * The happy path, verbatim from before the classification existed: promote to PAID and run
@@ -1846,12 +2011,12 @@ public class OrderService {
 
                 if (proofRes.getStatusCode().is2xxSuccessful() && proofRes.getBody() != null) {
                     JsonNode proofJson = objectMapper.readTree(proofRes.getBody());
-                    res.setPickupProofImageUrl(contaboObjectService.getPresignedUrl(proofJson.path("pickupImageUrl").asText(null)));
+                    res.setPickupProofImageUrl(contaboObjectService.getPresignedCourierUrl(proofJson.path("pickupImageUrl").asText(null)));
                     if (proofJson.has("pickupPhotoTakenAt")) {
                         res.setPickupProofTakenAt(Instant.parse(proofJson.get("pickupPhotoTakenAt").asText()));
                     }
-                    res.setDeliveryProofImageUrl(contaboObjectService.getPresignedUrl(proofJson.path("imageUrl").asText(null)));
-                    res.setDeliveryProofSignatureUrl(contaboObjectService.getPresignedUrl(proofJson.path("signatureUrl").asText(null)));
+                    res.setDeliveryProofImageUrl(contaboObjectService.getPresignedCourierUrl(proofJson.path("imageUrl").asText(null)));
+                    res.setDeliveryProofSignatureUrl(contaboObjectService.getPresignedCourierUrl(proofJson.path("signatureUrl").asText(null)));
                     res.setDeliveredTo(proofJson.path("deliveredTo").asText(null));
                     if (proofJson.has("photoTakenAt")) {
                         res.setDeliveryProofTakenAt(Instant.parse(proofJson.get("photoTakenAt").asText()));
@@ -1944,10 +2109,25 @@ public class OrderService {
      */
     @Transactional
     public OrderResponse adminUpdateStatus(UUID orderId, UUID adminUserId, AdminStatusUpdateRequest req) {
+        // Saying PAID is saying the money is in: it stamps paidAt, and isMoneyCollected() answers from
+        // that. The money's own routes are the payment listeners, the reconciler and the credit and
+        // bank transfer flows. This is the one route that stays for a person, for a bank transfer that
+        // has to be corrected by hand, and it is a superadmin's alone: holding order:status:update is
+        // permission to move parcels, not to declare that somebody has paid.
+        if (req.getStatus() == OrderStatus.PAID && !com.buyology.ecommerce.common.utils.SecurityUtils.isSuperAdmin()) {
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Only a superadmin can mark an order paid by hand");
+        }
+
         Order order = orderRepo.findById(orderId)
                 .orElseThrow(() -> new OrderNotFoundException(orderId));
 
         validateTransition(order, req.getStatus());
+
+        if (req.getStatus() == OrderStatus.PAID) {
+            log.warn("[ORDER] Order {} marked PAID by hand by superadmin {}: {}",
+                    orderId, adminUserId, req.getNotes());
+        }
 
         // Assign courier when moving to COURIER_ASSIGNED (legacy flow)
         if (req.getStatus() == OrderStatus.COURIER_ASSIGNED && req.getCourierUserId() != null) {
@@ -2067,6 +2247,19 @@ public class OrderService {
      */
     @Transactional
     public OrderResponse adminAddTracking(UUID orderId, UUID adminUserId, AdminTrackingUpdateRequest req) {
+        // Tracking records where a parcel is. It is not a second way into the two statuses that are
+        // about money: PAID belongs to adminUpdateStatus and the payment paths, and this method runs
+        // none of what a cancellation has to do, so CANCELLED here left a paid order dead with no
+        // refund, no credit returned and no courier stopped.
+        if (req.getStatus() == OrderStatus.PAID) {
+            throw new IllegalArgumentException("An order cannot be marked paid from its tracking.");
+        }
+        if (req.getStatus() == OrderStatus.CANCELLED) {
+            throw new IllegalArgumentException(
+                    "An order cannot be cancelled from its tracking. Update its status instead, "
+                    + "so the refund and stock are handled.");
+        }
+
         Order order = orderRepo.findById(orderId)
                 .orElseThrow(() -> new OrderNotFoundException(orderId));
 
@@ -2114,11 +2307,14 @@ public class OrderService {
         Order order = orderRepo.findById(orderId)
                 .orElseThrow(() -> new OrderNotFoundException(orderId));
 
-        String objectKey = String.format("orders/%s/%s-%s",
+        com.buyology.ecommerce.common.utils.FileValidationUtils.CustomerImage checked =
+                com.buyology.ecommerce.common.utils.FileValidationUtils.inspectCustomerImage(file);
+        String objectKey = String.format("orders/%s/%s-%s.%s",
                 order.getId(),
                 type.name().toLowerCase(),
-                UUID.randomUUID());
-        contaboObjectService.uploadFile(objectKey, file);
+                UUID.randomUUID(),
+                checked.extension());
+        contaboObjectService.uploadFile(objectKey, file, checked.contentType());
 
         Instant now = Instant.now();
         if (type == ProofType.PICKUP) {
@@ -2171,6 +2367,9 @@ public class OrderService {
         }
 
         boolean dispatched = order.getQuiqupOrderId() != null && !order.getQuiqupOrderId().isBlank();
+        if (needsCourierConfirmation(order.getStatus(), dispatched)) {
+            throw new IllegalStateException(HANDED_OVER_MESSAGE);
+        }
         var courier = dispatched
                 ? quiqupCancelService.cancelForOrder(orderId, reason)
                 : new com.buyology.ecommerce.quiqup.service.QuiqupCancelService.CancelResult(
@@ -2231,6 +2430,11 @@ public class OrderService {
             throw new IllegalStateException(
                     "This order can no longer be cancelled — it is already on its way to you.");
         }
+        // Re-checked for the same reason: the order may have been handed over during the pre-flight.
+        if (preflight.outcome() == com.buyology.ecommerce.quiqup.service.QuiqupCancelService.Outcome.NOTHING_TO_CANCEL
+                && needsCourierConfirmation(order.getStatus(), false)) {
+            throw new IllegalStateException(HANDED_OVER_MESSAGE);
+        }
         validateTransition(order, OrderStatus.CANCELLED);
 
         order.setCancellationReason(reason);
@@ -2252,6 +2456,29 @@ public class OrderService {
             selfProvider.getObject().applyCancellationSideEffects(saved, reason, refundAllowed);
         });
         return toOrderResponse(saved);
+    }
+
+    static final String HANDED_OVER_MESSAGE = "This order has already been handed to the courier or is waiting "
+            + "for collection, so it cannot be cancelled here. Please contact support and we will stop it "
+            + "and refund you once it is back with us.";
+
+    /**
+     * Whether cancelling from this status needs a courier partner to confirm the stop first.
+     *
+     * <p>From these statuses the goods may already have left. With a Quiqup job, its cancel pre-flight is
+     * that confirmation. Without one (store pickup, a market Quiqup does not serve, a job Quiqup refused)
+     * nothing could confirm it, and the cancellation refunded at once while the parcel kept moving, so
+     * the customer could keep both. Those now go through support, who refund once the goods are back.
+     */
+    @SuppressWarnings("deprecation") // legacy statuses kept for historical orders
+    static boolean needsCourierConfirmation(OrderStatus status, boolean dispatchedToQuiqup) {
+        if (dispatchedToQuiqup || status == null) {
+            return false;
+        }
+        return switch (status) {
+            case READY_FOR_PICKUP, IN_COURIER, COURIER_ASSIGNED, PICKED_UP -> true;
+            default -> false;
+        };
     }
 
     /** Statuses a customer is still allowed to cancel from (before the order leaves for delivery). */
@@ -2576,7 +2803,7 @@ public class OrderService {
                         .withZone(com.buyology.ecommerce.common.utils.BusinessZone.ID).format(order.getCreatedAt())
                     : "";
             String displayNo = "#" + order.getId().toString().substring(0, 8).toUpperCase();
-            String orderUrl = STOREFRONT_URL + "/en/orders/" + order.getId();
+            String orderUrl = storefrontBase() + "/en/orders/" + order.getId();
 
             emailService.sendOrderConfirmationEmail(
                     email, order.getRecipientFirstName(), displayNo, orderDate, lines, order.getCurrency(),
@@ -2594,11 +2821,14 @@ public class OrderService {
      * no Product proxies). Callers fall back to the SKU when a product has no translation.
      */
     private Map<UUID, String> resolveEnglishProductNames(List<OrderItem> items) {
-        List<UUID> productIds = items.stream()
+        return resolveEnglishProductNamesById(items.stream()
                 .map(OrderItem::getProductId)
                 .filter(java.util.Objects::nonNull)
                 .distinct()
-                .collect(java.util.stream.Collectors.toList());
+                .collect(java.util.stream.Collectors.toList()));
+    }
+
+    private Map<UUID, String> resolveEnglishProductNamesById(List<UUID> productIds) {
         if (productIds.isEmpty()) return java.util.Map.of();
 
         Map<UUID, String> english = new java.util.HashMap<>();
@@ -2736,7 +2966,7 @@ public class OrderService {
             String email = customerEmail(order);
             if (email == null) return;
             String displayNo = "#" + order.getId().toString().substring(0, 8).toUpperCase();
-            String orderUrl = STOREFRONT_URL + "/en/orders/" + order.getId();
+            String orderUrl = storefrontBase() + "/en/orders/" + order.getId();
             // For ready-for-pickup, include the store name/address so the customer knows where to collect.
             String pickupLocation = null;
             if (order.getStatus() == OrderStatus.READY_FOR_PICKUP) {
@@ -3046,7 +3276,7 @@ public class OrderService {
      */
     public void broadcastStatusUpdate(Order order, String proofImageUrl) {
         String destination = "/topic/orders/" + order.getId() + "/status";
-        String presignedUrl = contaboObjectService.getPresignedUrl(proofImageUrl);
+        String presignedUrl = contaboObjectService.getPresignedCourierUrl(proofImageUrl);
         java.util.Map<String, Object> payload = java.util.Map.of(
                 "orderId", order.getId().toString(),
                 "status",  order.getStatus().name(),
@@ -3149,9 +3379,24 @@ public class OrderService {
     }
 
     /**
-     * Supplier advances the status of an order containing their products. Suppliers
-     * own fulfilment for their items but cannot cancel/fail orders. Same transition
-     * rules as the admin flow (PACKAGING → IN_COURIER → IN_TRANSIT → DELIVERED).
+     * What a supplier may move an order to: fulfilment and nothing else. Not PAID, which is a statement
+     * about money, and not the legacy statuses, which no new order uses.
+     */
+    private static final Set<OrderStatus> SUPPLIER_STATUSES = Set.of(
+            OrderStatus.PACKAGING, OrderStatus.READY_FOR_PICKUP, OrderStatus.IN_COURIER,
+            OrderStatus.IN_TRANSIT, OrderStatus.DELIVERED);
+
+    /**
+     * Supplier advances the status of an order that is entirely theirs. Suppliers own fulfilment for
+     * their items but cannot cancel/fail orders or say an order has been paid for. Same transition
+     * rules as the admin flow (PACKAGING → IN_COURIER → IN_TRANSIT → DELIVERED), and those rules are
+     * what limit this to paid or cash orders: an unpaid card order can only go to PAID or CANCELLED,
+     * and both are refused here.
+     *
+     * <p>An order has one status, so moving it speaks for every line on it. One line of theirs used to
+     * be enough, and one cheap supplier line in a basket could walk platform stock out of the door. A
+     * basket with anyone else's lines is moved by staff until each supplier has a status of their own.
+     * Answered with a message rather than a 403, because the 403 hides why, and the portal shows this.
      */
     @Transactional
     public OrderResponse supplierUpdateStatus(UUID orderId, UUID supplierUserId,
@@ -3172,6 +3417,15 @@ public class OrderService {
         if (newStatus == OrderStatus.CANCELLED || newStatus == OrderStatus.FAILED) {
             throw new IllegalArgumentException("Suppliers cannot cancel or fail orders");
         }
+        if (!SUPPLIER_STATUSES.contains(newStatus)) {
+            throw new IllegalArgumentException("Suppliers can only move an order through packing and delivery");
+        }
+        boolean wholeOrder = order.getItems().stream()
+                .allMatch(i -> supplier.getId().equals(i.getSupplierId()));
+        if (!wholeOrder) {
+            throw new IllegalStateException(
+                    "This order also contains items from other sellers, so our team updates its status.");
+        }
         validateTransition(order, newStatus);
         transitionTo(order, newStatus);
         appendTrackingEvent(order, newStatus, notes, null, null, null, supplier.getId(), "SUPPLIER");
@@ -3181,6 +3435,58 @@ public class OrderService {
             notifyCustomerStatus(saved);
         });
         return toOrderResponse(saved);
+    }
+
+    /**
+     * A distributor moves a retail order of its region store through fulfilment, from the distributor
+     * dashboard. The same rules as {@link #supplierUpdateStatus}: packing and delivery only (never PAID,
+     * CANCELLED or FAILED, which are money or exceptions and stay with Dithari staff), the order must be
+     * entirely that store's, and the transition rules are the storefront's own, so an unpaid card order cannot
+     * move at all while a cash order can be packed before it is paid. The customer gets the same status email
+     * and push as when Dithari moves it.
+     *
+     * @param carrier      the courier's name, kept on the order (null leaves it as it is)
+     * @param trackingCode the courier's tracking number (null leaves it as it is)
+     * @throws OrderNotFoundException when the order has no line of this store
+     * @throws IllegalArgumentException for a status outside fulfilment
+     * @throws IllegalStateException for another store's lines in the order, or a transition the rules refuse
+     */
+    @Transactional
+    public OrderResponse storeFulfilmentUpdate(UUID orderId, UUID storeId, UUID actorId, OrderStatus newStatus,
+                                               String carrier, String trackingCode, String notes) {
+        Order order = orderRepo.findById(orderId)
+                .orElseThrow(() -> new OrderNotFoundException(orderId));
+        if (storeId == null || order.getItems().stream().noneMatch(i -> storeId.equals(i.getStoreId()))) {
+            throw new OrderNotFoundException(orderId);
+        }
+        if (newStatus == null || !SUPPLIER_STATUSES.contains(newStatus)) {
+            throw new IllegalArgumentException("A store can only move an order through packing and delivery");
+        }
+        if (!order.getItems().stream().allMatch(i -> storeId.equals(i.getStoreId()))) {
+            throw new IllegalStateException(
+                    "This order also contains items from other stores, so our team updates its status.");
+        }
+        validateTransition(order, newStatus);
+        if (carrier != null) order.setCarrierName(carrier);
+        if (trackingCode != null) order.setTrackingCode(trackingCode);
+        transitionTo(order, newStatus);
+        appendTrackingEvent(order, newStatus, notes, null, null, null, actorId, "DISTRIBUTOR");
+        Order saved = orderRepo.save(order);
+        runAfterCommit(() -> {
+            broadcastStatusUpdate(saved, null);
+            notifyCustomerStatus(saved);
+        });
+        return toOrderResponse(saved);
+    }
+
+    /** Whether the fulfilment rules allow moving this order to {@code next} now (for read-only views). */
+    public boolean allowsTransition(Order order, OrderStatus next) {
+        try {
+            validateTransition(order, next);
+            return true;
+        } catch (IllegalStateException e) {
+            return false;
+        }
     }
 
     /**
@@ -3242,6 +3548,7 @@ public class OrderService {
         if (stuck.isEmpty()) return;
         int promoted = 0;
         for (Order order : stuck) {
+            lockCartOf(order);
             entityManager.refresh(order, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
             if (order.getStatus() != OrderStatus.PENDING_PAYMENT) continue;
             // Only act on orders that have had time to receive their webhook.
@@ -3740,7 +4047,7 @@ public class OrderService {
         res.setLatitude(e.getLatitude());
         res.setLongitude(e.getLongitude());
         res.setLocationDescription(e.getLocationDescription());
-        res.setProofImageUrl(contaboObjectService.getPresignedUrl(e.getProofImageUrl()));
+        res.setProofImageUrl(contaboObjectService.getPresignedCourierUrl(e.getProofImageUrl()));
         res.setActorId(e.getActorId());
         res.setActorRole(e.getActorRole());
         res.setCreatedAt(e.getCreatedAt());

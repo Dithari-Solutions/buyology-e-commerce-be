@@ -68,6 +68,14 @@ class PartnershipMarketMigrationIT {
             assertNull(rs.getString(1), "requests from before V70 came from business.buyology.online");
         }
 
+        // The entity is validated as it is today, so bring the table up to date first. V79 is the only
+        // later migration that touches partnership_requests; the others need tables this test never creates.
+        try (Connection c = connect(); Statement s = c.createStatement();
+             InputStream v79 = getClass().getResourceAsStream("/db/migration/V79__partnership_confirmation_limit.sql")) {
+            assertNotNull(v79);
+            s.execute(new String(v79.readAllBytes(), StandardCharsets.UTF_8));
+        }
+
         StandardServiceRegistry registry = new StandardServiceRegistryBuilder()
                 .applySetting(AvailableSettings.JAKARTA_JDBC_URL, postgres.getJdbcUrl())
                 .applySetting(AvailableSettings.JAKARTA_JDBC_USER, postgres.getUsername())

@@ -80,6 +80,14 @@ public class WarrantyCard {
     @Column(name = "condition_label", length = 60)
     private String conditionLabel;
 
+    /**
+     * Who sold the unit, as printed on the card: fixed when the card is issued, like the product snapshot,
+     * so a later rebrand never rewrites a card already in a customer's hands. Null on cards from before
+     * V97 wrote it back as "Buyology", and on cards a pre-V97 image issued during the deploy.
+     */
+    @Column(name = "sold_by", length = 120)
+    private String soldBy;
+
     /** JSON array of {label, value}, the product's main specs in display order. */
     @org.hibernate.annotations.JdbcTypeCode(org.hibernate.type.SqlTypes.JSON)
     @Column(name = "specs", columnDefinition = "jsonb")
@@ -136,6 +144,9 @@ public class WarrantyCard {
 
     public WarrantyCardStatus getStatus() { return status; }
     public void setStatus(WarrantyCardStatus status) { this.status = status; }
+
+    public String getSoldBy() { return soldBy; }
+    public void setSoldBy(String soldBy) { this.soldBy = soldBy; }
 
     public String getVoidReason() { return voidReason; }
     public void setVoidReason(String voidReason) { this.voidReason = voidReason; }

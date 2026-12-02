@@ -25,7 +25,6 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -42,6 +41,13 @@ import java.util.UUID;
 public class PaymentService {
 
     private static final Logger log = LoggerFactory.getLogger(PaymentService.class);
+
+    private static final String COULD_NOT_ASK_PAYMOB = "Paymob could not be asked to confirm this payment";
+    private static final String PAYMOB_HAS_NOT_CONFIRMED = "Paymob does not confirm this payment yet";
+    /** What the audit row says of a signed success that is waiting rather than refused. */
+    private static final List<String> AWAITING_PAYMOB = List.of(COULD_NOT_ASK_PAYMOB, PAYMOB_HAS_NOT_CONFIRMED);
+    /** How long one of those rows holds back a new charge. The sweep has had a day of tries by then. */
+    private static final java.time.Duration AWAITING_PAYMOB_HOLD = java.time.Duration.ofHours(24);
 
     private final PaymentProviderRepository providerRepo;
     private final PaymentMethodConfigRepository methodConfigRepo;
@@ -68,6 +74,12 @@ public class PaymentService {
     private final org.springframework.beans.factory.ObjectProvider<com.buyology.ecommerce.order.repository.OrderRepository> orderRepoProvider;
     private final com.buyology.ecommerce.auth.repository.AuthCredentialRepository authCredentialRepo;
     private final com.buyology.ecommerce.user.service.AccountStatusValidator accountStatusValidator;
+    private final PaymentRedirectPolicy redirectPolicy;
+    private final PaymentAnomalyService anomalyService;
+    private final com.buyology.ecommerce.membership.repository.CreditPaybackAttemptRepository paybackAttemptRepo;
+    private final com.buyology.ecommerce.cart.repository.CartRepository cartRepository;
+    /** See {@code payments.cart-first-enabled} in application-prod.properties. */
+    private final boolean cartFirstEnabled;
 
     public PaymentService(
             RefundClaimStore refundClaimStore,
@@ -87,7 +99,13 @@ public class PaymentService {
             org.springframework.beans.factory.ObjectProvider<com.buyology.ecommerce.membership.service.CreditPaybackService> creditPaybackProvider,
             org.springframework.beans.factory.ObjectProvider<com.buyology.ecommerce.order.repository.OrderRepository> orderRepoProvider,
             com.buyology.ecommerce.auth.repository.AuthCredentialRepository authCredentialRepo,
-            com.buyology.ecommerce.user.service.AccountStatusValidator accountStatusValidator) {
+            com.buyology.ecommerce.user.service.AccountStatusValidator accountStatusValidator,
+            PaymentRedirectPolicy redirectPolicy,
+            PaymentAnomalyService anomalyService,
+            com.buyology.ecommerce.membership.repository.CreditPaybackAttemptRepository paybackAttemptRepo,
+            com.buyology.ecommerce.cart.repository.CartRepository cartRepository,
+            @org.springframework.beans.factory.annotation.Value(
+                    "${payments.cart-first-enabled:true}") boolean cartFirstEnabled) {
         this.providerRepo = providerRepo;
         this.methodConfigRepo = methodConfigRepo;
         this.transactionRepo = transactionRepo;
@@ -106,6 +124,11 @@ public class PaymentService {
         this.orderRepoProvider = orderRepoProvider;
         this.authCredentialRepo = authCredentialRepo;
         this.accountStatusValidator = accountStatusValidator;
+        this.redirectPolicy = redirectPolicy;
+        this.anomalyService = anomalyService;
+        this.paybackAttemptRepo = paybackAttemptRepo;
+        this.cartRepository = cartRepository;
+        this.cartFirstEnabled = cartFirstEnabled;
     }
 
     /**
@@ -176,6 +199,9 @@ public class PaymentService {
         // Block payment for accounts pending deletion — they must recover their account first
         // (also prevents charging the cart-first flow before its order is created on success).
         accountStatusValidator.requireActiveAccount(currentUserId);
+        if (req.getAppOrderId() == null) {
+            admitCartFirst(req);
+        }
         // Store-pickup orders need no delivery address; only enforce the address
         // requirement for deliver-to-me orders (the order-first flow — mobile — has
         // the order here, so its delivery method tells us which). The cart-first flow
@@ -254,11 +280,29 @@ public class PaymentService {
                                     + "). It cannot be charged again — contact support.");
                         });
 
+                // The other way to be paid and look unpaid: a signed success waits for Paymob's own
+                // word now, so while Paymob's read API is failing the attempt stays PENDING and the
+                // order keeps offering Pay Again, with the sweep twenty minutes away. A new charge here
+                // would take the full amount a second time. Not for ever, though: after a day this is
+                // a person's problem, and a customer whose payment really failed must be able to pay.
+                if (webhookEventRepo.existsSuccessAwaitingConfirmation(order.getId(),
+                        List.of(PaymentStatus.PENDING, PaymentStatus.PROCESSING), AWAITING_PAYMOB,
+                        Instant.now().minus(AWAITING_PAYMOB_HOLD))) {
+                    throw new IllegalStateException("We are still confirming your last payment for this "
+                            + "order. Please check back in a few minutes.");
+                }
+
+                // The order's own currency, whatever the client named. Taking the client's meant the
+                // total was converted out to a unit of its choosing and back again, rounded both ways,
+                // and in a high-value unit that rounding is real money. Replaced rather than refused,
+                // like the amount below: both clients send the order's currency, so a mismatch is
+                // never a customer who needs an error.
+                if (order.getCurrency() != null && !order.getCurrency().equalsIgnoreCase(req.getCurrency())) {
+                    log.warn("[PAYMENT] Order {}: client named {} but the order is in {}. Using the order's.",
+                            order.getId(), req.getCurrency(), order.getCurrency());
+                    req.setCurrency(order.getCurrency());
+                }
                 BigDecimal orderTotal = order.getTotalAmount() == null ? BigDecimal.ZERO : order.getTotalAmount();
-                BigDecimal totalInReqCcy = order.getCurrency() != null
-                        && order.getCurrency().equalsIgnoreCase(req.getCurrency())
-                        ? orderTotal
-                        : currencyExchangeService.convert(orderTotal, order.getCurrency(), req.getCurrency());
 
                 // The order's total is what gets charged — not the client's number.
                 //
@@ -275,12 +319,12 @@ public class PaymentService {
                 // total is usually a storefront bug worth seeing (it is how the express delivery fee
                 // discrepancy would have surfaced).
                 if (req.getAmount() != null
-                        && req.getAmount().subtract(totalInReqCcy).abs().compareTo(new BigDecimal("0.01")) > 0) {
+                        && req.getAmount().subtract(orderTotal).abs().compareTo(new BigDecimal("0.01")) > 0) {
                     log.warn("[PAYMENT] Order {}: client asked to pay {} {} but the order total is {} {}. "
                                     + "Charging the order total.",
-                            order.getId(), req.getAmount(), req.getCurrency(), totalInReqCcy, req.getCurrency());
+                            order.getId(), req.getAmount(), req.getCurrency(), orderTotal, req.getCurrency());
                 }
-                effectiveAmount = totalInReqCcy;
+                effectiveAmount = orderTotal;
             }
             if (order != null && order.getCreditApplied() != null
                     && order.getCreditApplied().compareTo(BigDecimal.ZERO) > 0) {
@@ -314,6 +358,13 @@ public class PaymentService {
         UserAddress address = req.getAddressId() != null
                 ? addressRepo.findById(req.getAddressId()).orElse(null)
                 : null;
+        // It goes onto the hosted page as billing data, and on the cart-first branch into the metadata
+        // the order is later built from. Admins may pay a customer's order, so they may name its address.
+        if (address != null && !SecurityUtils.isAdmin()
+                && (address.getUser() == null || !currentUserId.equals(address.getUser().getId()))) {
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Address does not belong to the authenticated user");
+        }
         // The ORDER is the last-resort source for billing data, and in practice the usual one:
         // storefront clients send appOrderId without addressId, and Paymob's hosted page then
         // showed "NA" for street/city/apartment on every checkout even though the order carried
@@ -363,9 +414,7 @@ public class PaymentService {
         // 1. Save pending transaction first to get a UUID for merchant_order_id
         PaymentTransaction tx = savePendingTransaction(req, provider, config, convertedAmount, amountCents, targetCurrency);
 
-        String redirectionUrl = req.getRedirectionUrl() != null && !req.getRedirectionUrl().isBlank()
-                ? req.getRedirectionUrl()
-                : paymobProperties.getRedirectionUrl();
+        String redirectionUrl = redirectPolicy.resolve(req.getRedirectionUrl());
 
         // 2. Call Paymob API using tx.id as merchant_order_id. Any failure here (HTTP error,
         // malformed response, parse NPE, …) is converted to a PaymentGatewayException so the
@@ -393,6 +442,31 @@ public class PaymentService {
 
         // 3. Update transaction with Paymob IDs
         return finalizeTransactionWithProvider(tx.getId(), intention);
+    }
+
+    /**
+     * The cart-first branch: a payment with no order yet, for the amount the client asked to pay.
+     *
+     * <p>Neither client uses it any more, and it is the one path here that charges the client's number,
+     * so it should go. It has not gone yet because an installed app cannot be updated at once and an
+     * older build may still depend on it. So every use is logged, for the owner to read before setting
+     * {@code PAYMENTS_CART_FIRST_ENABLED=false}, which needs a redeploy but no new code. While it stays
+     * open the amount is settled by {@link PaidAmountPolicy}, which sends anything short to review.
+     *
+     * <p>The cart must be the caller's. The order is built for the cart's owner, so without this one
+     * shopper's payment could put an order on another shopper's account.
+     */
+    private void admitCartFirst(InitiatePaymentRequest req) {
+        if (!cartFirstEnabled) {
+            log.warn("[PAYMENT] Refused a cart-first payment on cart {}: the branch is switched off",
+                    req.getCartId());
+            throw new IllegalArgumentException("Please update the app to complete this payment.");
+        }
+        log.warn("[PAYMENT] Cart-first payment on cart {} for {} {}: this branch is due to be removed",
+                req.getCartId(), req.getAmount(), req.getCurrency());
+        var cart = cartRepository.findById(req.getCartId())
+                .orElseThrow(() -> new IllegalArgumentException("Cart not found"));
+        SecurityUtils.requireSelfOrAdmin(cart.getAuthCredential() == null ? null : cart.getAuthCredential().getUserId());
     }
 
     /**
@@ -554,9 +628,7 @@ public class PaymentService {
         PaymentTransaction tx = (existing != null) ? existing
                 : savePendingCourierFeeTransaction(req, config, convertedAmount, amountCents, targetCurrency);
 
-        String redirectionUrl = req.redirectionUrl() != null && !req.redirectionUrl().isBlank()
-                ? req.redirectionUrl()
-                : paymobProperties.getRedirectionUrl();
+        String redirectionUrl = redirectPolicy.resolve(req.redirectionUrl());
 
         PaymobClient.IntentionResult intention = paymobClient.createIntention(
                 provider.getSecretKey(), provider.getBaseUrl(),
@@ -692,8 +764,20 @@ public class PaymentService {
     // Webhook handling
     // =========================================================================
 
+    /**
+     * Applies one signed Paymob callback.
+     *
+     * @return false when Paymob should deliver it again, because nothing is settled and a later
+     *         delivery could finish it; true when this delivery is finished with
+     */
     @Transactional
-    public void handleWebhook(String rawPayload, String receivedHmac) {
+    public boolean handleWebhook(String rawPayload, String receivedHmac) {
+        return handleWebhook(rawPayload, receivedHmac, null);
+    }
+
+    /** @param sourceIp where the delivery came from, kept with a rejected one; may be null */
+    @Transactional
+    public boolean handleWebhook(String rawPayload, String receivedHmac, String sourceIp) {
         PaymentProvider provider = providerRepo.findFirstByIsActiveTrue()
                 .orElseThrow(() -> new IllegalStateException("No active payment provider"));
 
@@ -703,8 +787,8 @@ public class PaymentService {
         boolean hmacValid = validateHmac(rawPayload, receivedHmac, provider.getHmacSecret());
         if (!hmacValid) {
             log.warn("[WEBHOOK] Rejecting webhook with invalid HMAC; no state will be mutated");
-            saveWebhookEvent(provider, null, null, false, rawPayload, "Invalid HMAC");
-            return;
+            saveWebhookEvent(provider, null, null, false, rejectedDelivery(rawPayload, sourceIp), "Invalid HMAC");
+            return true;
         }
 
         JsonNode root;
@@ -721,22 +805,25 @@ public class PaymentService {
 
         String maybeMoid = gatewayMerchantReference(obj);
 
-        PaymentTransaction transaction = null;
-        boolean creditPayback = maybeMoid != null && maybeMoid.startsWith(
+        // The route is chosen by the signed Paymob order id. The reference is not signed, so a CRED-
+        // reference on a callback proves nothing: an order payment keeps resolving to its order, and
+        // a reference alone can only reach the gateway-proven route in settleCreditPayback.
+        Long signedOrderId = signedOrderId(obj);
+        com.buyology.ecommerce.membership.domain.CreditPaybackAttempt payback = signedOrderId == null
+                ? null : paybackAttemptRepo.findByPaymobOrderId(signedOrderId).orElse(null);
+        PaymentTransaction transaction = payback != null ? null : resolveTransactionFromPayload(root);
+        boolean claimsPayback = maybeMoid != null && maybeMoid.startsWith(
                 com.buyology.ecommerce.membership.service.CreditPaybackService.MERCHANT_ID_PREFIX);
-        if (!creditPayback) {
-            transaction = resolveTransactionFromPayload(root);
-            if (transaction == null) {
-                log.error("[WEBHOOK] No local payment matches Paymob transaction {}; leaving the event retryable", providerTxnIdStr);
-                saveWebhookEvent(provider, null, providerTxnIdStr, true, rawPayload, "Unresolved transaction");
-                return;
-            }
+        if (payback == null && transaction == null && !claimsPayback) {
+            log.error("[WEBHOOK] No local payment matches Paymob transaction {}; leaving the event retryable", providerTxnIdStr);
+            saveWebhookEvent(provider, null, providerTxnIdStr, true, rawPayload, "Unresolved transaction");
+            return true;
         }
 
-        // 1. TRUE IDEMPOTENCY (INSERT-first). Reserve this event in the ledger before doing any
-        //    work. A duplicate/replayed delivery collides on the UNIQUE constraint and is skipped
-        //    — protecting both the normal and CRED- branches from double-processing (e.g. double
-        //    credit on the payback flow).
+        // 1. TRUE IDEMPOTENCY (INSERT-first). Reserve this event in the ledger before changing
+        //    anything. A duplicate/replayed delivery collides on the UNIQUE constraint and is
+        //    skipped — protecting both the normal and CRED- branches from double-processing (e.g.
+        //    double credit on the payback flow).
         //
         //    The key is the transaction id PLUS THE OUTCOME IT REPORTS, and the outcome half is
         //    not optional. Paymob sends one terminal webhook for a card, but an instalment payment
@@ -753,37 +840,32 @@ public class PaymentService {
         String baseKey = providerTxnIdStr != null ? providerTxnIdStr : maybeMoid;
         String eventKey = baseKey == null ? null : baseKey + ":" + outcomeKey;
         if (baseKey == null) {
-            log.error("[WEBHOOK] No event key (txn id / merchant_order_id) in payload. raw={}", rawPayload);
+            log.error("[WEBHOOK] No event key (txn id / merchant_order_id) in payload");
             saveWebhookEvent(provider, null, null, true, rawPayload, "No event key");
-            return;
-        }
-        if (!reserveEventKey(eventKey)) {
-            log.info("[WEBHOOK] Duplicate/replayed event {} — already processed. Skipping.", eventKey);
-            return;
+            return true;
         }
 
-        // 2. B2B credit payback short-circuit
-        // CreditPaybackService creates Paymob intentions with merchant_order_id="CRED-<usageId>"
-        // and does NOT create a PaymentTransaction row. Detect that and route to the payback flow.
-        if (maybeMoid != null && maybeMoid.startsWith(
-                com.buyology.ecommerce.membership.service.CreditPaybackService.MERCHANT_ID_PREFIX)) {
-            boolean success = obj.has("success") && obj.get("success").asBoolean();
-            if (!success) {
-                log.info("[WEBHOOK][CRED] Non-success webhook for {}, skipping", maybeMoid);
-                saveWebhookEvent(provider, null, providerTxnIdStr, true, rawPayload, "non-success");
-                return;
+        // 2. B2B credit payback: no PaymentTransaction row, and its own rules.
+        if (transaction == null) {
+            return settleCreditPayback(provider, payback, obj, rawPayload, providerTxnIdStr, eventKey);
+        }
+
+        // 3. A signature only says who sent this, so a success is a reason to ask Paymob, not an
+        //    answer. Asked before the event is claimed and before the row is locked: a delivery that
+        //    cannot be confirmed must leave the event free for a retry and the payment for the sweep.
+        JsonNode confirmed = null;
+        if (isSuccess(obj) && !isTerminal(transaction.getStatus())) {
+            GatewayConfirmation answer = confirmSuccessAtGateway(transaction, obj, providerTxnIdStr);
+            if (answer.refusal() != null) {
+                saveWebhookEvent(provider, transaction, providerTxnIdStr, true, rawPayload, answer.refusal());
+                return !answer.deliverAgain();
             }
-            long amountCents = obj.has("amount_cents") ? obj.get("amount_cents").asLong() : 0L;
-            BigDecimal amountAed = BigDecimal.valueOf(amountCents).movePointLeft(2);
-            try {
-                creditPaybackProvider.getObject().markPaid(maybeMoid, amountAed);
-                saveWebhookEvent(provider, null, providerTxnIdStr, true, rawPayload, null);
-            } catch (Exception e) {
-                log.error("[WEBHOOK][CRED] markPaid failed for {}", maybeMoid, e);
-                saveWebhookEvent(provider, null, providerTxnIdStr, true, rawPayload, e.getMessage());
-                throw e;
-            }
-            return;
+            confirmed = answer.reply();
+        }
+
+        if (!reserveEventKey(eventKey)) {
+            log.info("[WEBHOOK] Duplicate/replayed event {} — already processed. Skipping.", eventKey);
+            return true;
         }
 
         // Lock and re-read before deciding, as the re-check and the sweep do. Without it a webhook
@@ -794,13 +876,13 @@ public class PaymentService {
         if (isTerminal(transaction.getStatus())) {
             log.info("[WEBHOOK] Transaction {} already terminal ({}). Skipping.", transaction.getId(), transaction.getStatus());
             saveWebhookEvent(provider, transaction, providerTxnIdStr, true, rawPayload, null);
-            return;
+            return true;
         }
 
         // 4. Process status update
         try {
             PaymentStatus before = transaction.getStatus();
-            applyWebhookToTransaction(transaction, obj, providerTxnId);
+            applyWebhookToTransaction(transaction, confirmed != null ? confirmed : obj, providerTxnId);
             transactionRepo.saveAndFlush(transaction);
 
             log.info("[WEBHOOK] Transaction {} updated to {}", transaction.getId(), transaction.getStatus());
@@ -810,11 +892,222 @@ public class PaymentService {
             }
 
             saveWebhookEvent(provider, transaction, providerTxnIdStr, hmacValid, rawPayload, null);
+            return true;
         } catch (Exception e) {
             log.error("[WEBHOOK] Error processing transaction {}", transaction.getId(), e);
             saveWebhookEvent(provider, transaction, providerTxnIdStr, hmacValid, rawPayload, e.getMessage());
             throw e;
         }
+    }
+
+    /**
+     * A repayment of B2B credit, which has no PaymentTransaction row of its own.
+     *
+     * <p>Credit is spendable money, so this is the callback worth forging, and nothing it says is
+     * believed on its own: its fields must have their one exact form, and Paymob's own record has to
+     * confirm the amount. No sweep covers paybacks, so a delivery that could not be confirmed asks to
+     * be sent again. One that is refused stays in the audit table, with its reason, for a person.
+     *
+     * @param attempt the checkout the signed order id names; null for one with no stored attempt,
+     *                such as a checkout opened by the previous image, which Paymob must then prove
+     */
+    private boolean settleCreditPayback(PaymentProvider provider,
+                                        com.buyology.ecommerce.membership.domain.CreditPaybackAttempt attempt,
+                                        JsonNode obj, String rawPayload, String providerTxnId, String eventKey) {
+        if (!isSuccess(obj)) {
+            if (reserveEventKey(eventKey)) {
+                log.info("[WEBHOOK][CRED] Non-success webhook for transaction {}, skipping", providerTxnId);
+                saveWebhookEvent(provider, null, providerTxnId, true, rawPayload, "non-success");
+            }
+            return true;
+        }
+
+        PaybackProof proof = provePayback(provider, attempt, obj, providerTxnId);
+        if (proof.refusal() != null) {
+            log.error("[WEBHOOK][CRED] Transaction {} not credited: {}", providerTxnId, proof.refusal());
+            saveWebhookEvent(provider, null, providerTxnId, true, rawPayload, proof.refusal());
+            return !proof.deliverAgain();
+        }
+        if (!reserveEventKey(eventKey)) {
+            log.info("[WEBHOOK][CRED] Duplicate/replayed event {} — already processed. Skipping.", eventKey);
+            return true;
+        }
+
+        try {
+            BigDecimal amountAed = BigDecimal.valueOf(proof.amountCents()).movePointLeft(2);
+            BigDecimal credited = creditPaybackProvider.getObject().markPaid(proof.reference(), amountAed);
+            if (attempt != null) {
+                attempt.setSettledAt(Instant.now());
+                paybackAttemptRepo.save(attempt);
+            }
+            saveWebhookEvent(provider, null, providerTxnId, true, rawPayload,
+                    credited.signum() > 0 ? null : "Paid at Paymob but nothing was owed: needs a person");
+        } catch (Exception e) {
+            log.error("[WEBHOOK][CRED] markPaid failed for {}", proof.reference(), e);
+            saveWebhookEvent(provider, null, providerTxnId, true, rawPayload, e.getMessage());
+            throw e;
+        }
+        return true;
+    }
+
+    /** What a payback may be credited as, or why it may not. */
+    private record PaybackProof(String reference, long amountCents, String refusal, boolean deliverAgain) {
+        static PaybackProof proven(String reference, long amountCents) {
+            return new PaybackProof(reference, amountCents, null, false);
+        }
+        static PaybackProof refused(String why) {
+            return new PaybackProof(null, 0, why, false);
+        }
+        static PaybackProof tryLater(String why) {
+            return new PaybackProof(null, 0, why, true);
+        }
+    }
+
+    private PaybackProof provePayback(PaymentProvider provider,
+                                      com.buyology.ecommerce.membership.domain.CreditPaybackAttempt attempt,
+                                      JsonNode obj, String providerTxnId) {
+        String cardIntegration = methodConfigRepo
+                .findByProviderAndMethodTypeAndIsActiveTrue(provider, PaymentMethodType.CARD)
+                .map(PaymentMethodConfig::getIntegrationId).orElse(null);
+        String malformed = PaymobCallbackFormat.problem(obj, cardIntegration, paymobProperties.getOwnerId());
+        if (malformed != null) {
+            return PaybackProof.refused("Credit payback refused: bad " + malformed);
+        }
+
+        JsonNode reply;
+        try {
+            reply = paymobClient.getTransaction(provider.getSecretKey(), provider.getApiKey(),
+                    provider.getBaseUrl(), providerTxnId);
+        } catch (RuntimeException gatewayFailure) {
+            log.warn("[WEBHOOK][CRED] Could not confirm transaction {}: {}", providerTxnId,
+                    gatewayFailure.getMessage());
+            return PaybackProof.tryLater("Paymob could not be asked to confirm this payback");
+        }
+        if (reply == null || !providerTxnId.equals(reply.path("id").asText()) || !isPaid(reply)) {
+            return PaybackProof.refused("Credit payback refused: Paymob does not confirm it");
+        }
+
+        long paidCents = reply.path("amount_cents").asLong(-1L);
+        Long replyOrderId = gatewayOrderId(reply);
+        if (paidCents != obj.path("amount_cents").asLong(-2L) || !"AED".equalsIgnoreCase(reply.path("currency").asText())
+                || replyOrderId == null || !replyOrderId.equals(signedOrderId(obj))) {
+            return PaybackProof.refused("Credit payback refused: Paymob's record does not match the callback");
+        }
+        if (attempt != null) {
+            if (attempt.getSettledAt() != null) {
+                return PaybackProof.refused("Credit payback refused: this checkout was already credited");
+            }
+            if (paidCents != attempt.getAmountCents()) {
+                return PaybackProof.refused("Credit payback refused: not the amount this checkout charged");
+            }
+            return PaybackProof.proven(attempt.getMerchantOrderId(), paidCents);
+        }
+
+        // Only Paymob's own record of the reference counts here, never the one on the callback.
+        String reference = gatewayMerchantReference(reply);
+        if (reference == null || !reference.startsWith(
+                com.buyology.ecommerce.membership.service.CreditPaybackService.MERCHANT_ID_PREFIX)) {
+            return PaybackProof.refused("Credit payback unproven: needs manual review against Paymob");
+        }
+        // Before the ledger key carried its outcome an event was held under the bare id, which the
+        // claim would not collide with, and Paymob's record of an old payment still reads as paid.
+        if (processedWebhookEventRepo.existsByEventKey(providerTxnId)) {
+            return PaybackProof.refused("Credit payback refused: this transaction was already processed");
+        }
+        return PaybackProof.proven(reference, paidCents);
+    }
+
+    /**
+     * Paymob's answer about a callback that reports success.
+     *
+     * @param reply        Paymob's own record, when it confirms the payment
+     * @param refusal      why nothing may settle, for the audit row; null when {@code reply} is set
+     * @param deliverAgain whether a later delivery could get a different answer
+     */
+    private record GatewayConfirmation(JsonNode reply, String refusal, boolean deliverAgain) {
+        static GatewayConfirmation confirmed(JsonNode reply) {
+            return new GatewayConfirmation(reply, null, false);
+        }
+        static GatewayConfirmation refused(String why) {
+            return new GatewayConfirmation(null, why, false);
+        }
+        static GatewayConfirmation tryLater(String why) {
+            return new GatewayConfirmation(null, why, true);
+        }
+    }
+
+    /**
+     * Asks Paymob whether the success a callback reports is real.
+     *
+     * <p>The HMAC proves only that the sender holds the secret, and that secret has been in git
+     * history. So nothing settles on a signature: the transaction it names has to exist at Paymob,
+     * be paid, and match this attempt. A refusal leaves the payment exactly as it was, so the
+     * settlement sweep, which asks the same question, can still finish it.
+     *
+     * <p>Runs inside the webhook's transaction but before any write or row lock, as the re-check
+     * does, so nothing waits on a lock while Paymob is slow. The pooled connection is held meanwhile,
+     * though, and that pool is shared: the lookup makes up to three calls, so up to 45 seconds if Paymob
+     * times out on all of them. Only a signed callback gets this far.
+     */
+    private GatewayConfirmation confirmSuccessAtGateway(PaymentTransaction tx, JsonNode callback,
+                                                        String providerTxnId) {
+        if (isReversal(callback)) {
+            recordReversal(tx, providerTxnId, "WEBHOOK");
+            return GatewayConfirmation.refused("Reversal of an unsettled payment");
+        }
+        if (!isPaid(callback)) {
+            log.warn("[WEBHOOK] Transaction {} reports success but is not a completed payment; leaving "
+                    + "attempt {} as it is", providerTxnId, tx.getId());
+            return GatewayConfirmation.refused("Success without a completed payment");
+        }
+        if (providerTxnId == null) {
+            return GatewayConfirmation.refused("Success with no transaction id to confirm");
+        }
+
+        PaymentProvider provider = providerFor(tx);
+        JsonNode reply;
+        try {
+            reply = paymobClient.getTransaction(provider.getSecretKey(), provider.getApiKey(),
+                    provider.getBaseUrl(), providerTxnId);
+        } catch (RuntimeException gatewayFailure) {
+            log.warn("[WEBHOOK] Could not confirm Paymob transaction {} for attempt {}; it stays "
+                    + "unsettled for a redelivery or the sweep: {}", providerTxnId, tx.getId(),
+                    gatewayFailure.getMessage());
+            return GatewayConfirmation.tryLater(COULD_NOT_ASK_PAYMOB);
+        }
+        if (reply == null || !providerTxnId.equals(reply.path("id").asText())) {
+            log.error("[WEBHOOK] Paymob has no record of signed transaction {} for attempt {}",
+                    providerTxnId, tx.getId());
+            return GatewayConfirmation.refused("Paymob did not return this transaction");
+        }
+        if (isReversal(reply)) {
+            recordReversal(tx, providerTxnId, "WEBHOOK");
+            return GatewayConfirmation.refused("Reversal of an unsettled payment");
+        }
+        if (!isPaid(reply)) {
+            log.warn("[WEBHOOK] Paymob does not confirm the signed success of transaction {} for "
+                    + "attempt {}", providerTxnId, tx.getId());
+            return GatewayConfirmation.tryLater(PAYMOB_HAS_NOT_CONFIRMED);
+        }
+        if (!belongsByReference(tx, reply) || !webhookMoneyMatchesTransaction(tx, reply)) {
+            log.error("[WEBHOOK] Paymob's record of transaction {} does not match attempt {}",
+                    providerTxnId, tx.getId());
+            return GatewayConfirmation.refused("Paymob's record does not match this payment");
+        }
+        return GatewayConfirmation.confirmed(reply);
+    }
+
+    /**
+     * Makes a reversal of a never-settled payment somebody's problem.
+     *
+     * <p>UNEXPECTED_ORDER_STATE, not a kind of its own: this is the "automation must not move money"
+     * case, and here the money has already gone back, so it must never reach the automatic refunds.
+     */
+    private void recordReversal(PaymentTransaction tx, String providerTxnId, String detectedBy) {
+        anomalyService.recordAndAlert(com.buyology.ecommerce.payment.enums.PaymentAnomalyKind.UNEXPECTED_ORDER_STATE,
+                tx, tx.getAppOrderId(), null,
+                "Paymob reports transaction " + providerTxnId + " as refunded or voided while this "
+                        + "payment was never settled here. Nothing was settled.", detectedBy);
     }
 
     /**
@@ -902,16 +1195,6 @@ public class PaymentService {
         }
     }
 
-    /**
-     * INSERT-first idempotency guard. Attempts to claim {@code eventKey} in the
-     * processed-events ledger. Returns {@code true} if the claim succeeded (this
-     * is the first time we see the event), {@code false} if the row already
-     * exists — i.e. the event is a duplicate/replay and must be skipped.
-     *
-     * The insert is flushed eagerly so the UNIQUE constraint is enforced now,
-     * letting two concurrently-delivered copies serialize: the loser sees the
-     * {@link DataIntegrityViolationException} and bails out.
-     */
     /**
      * Ask Paymob what an order's payment really did, and settle the order if it was paid.
      *
@@ -1094,12 +1377,19 @@ public class PaymentService {
         if (isReversal(reply)) {
             log.warn("[RECHECK] Order {}: Paymob reports transaction {} as refunded or voided; not "
                     + "settling it", orderId, reply.path("id").asText());
+            if (isSuccess(reply) && !isTerminal(tx.getStatus())) {
+                recordReversal(tx, reply.path("id").asText(), "RECHECK");
+            }
             return new RecheckResult(false, tx.getStatus().name(),
                     "Paymob shows this payment as refunded or voided. Nothing was changed.");
         }
         if (isAuthorisationOnly(reply)) {
             return new RecheckResult(false, tx.getStatus().name(),
                     "Paymob shows an authorization only; capture has not been confirmed. Nothing was changed.");
+        }
+        if (isSuccess(reply) && !isPaid(reply)) {
+            return new RecheckResult(false, tx.getStatus().name(),
+                    "Paymob has not confirmed a completed live payment. Nothing was changed.");
         }
         Long numericTxnId;
         try {
@@ -1257,8 +1547,8 @@ public class PaymentService {
             throw new IllegalStateException("Paymob did not return the requested transaction.");
         }
         if (known == null) known = findAttemptByGatewayReferences(reply);
-        boolean paid = isSuccess(reply) && !reply.path("pending").asBoolean(false)
-                && !isReversal(reply) && !isAuthorisationOnly(reply);
+        // Stricter than settling while the strict check is off: a human is about to act on this.
+        boolean paid = isPaid(reply) && !reply.path("pending").asBoolean(false);
         var orders = orderRepoProvider.getIfAvailable();
         var order = known == null || known.getAppOrderId() == null || orders == null
                 ? null : orders.findById(known.getAppOrderId()).orElse(null);
@@ -1393,6 +1683,22 @@ public class PaymentService {
                 && !reply.path("is_captured").asBoolean(false);
     }
 
+    /**
+     * The one definition of "this money is ours", for the webhook, the sweep and the admin lookup.
+     *
+     * <p>Refunds, voids and authorizations never count. Pending and test mode count only under
+     * {@code paymob.strict-paid-check}: no stored payload has confirmed either field yet, and a
+     * wrong guess would leave genuine payments unsettled. A reply that does not mention
+     * {@code is_live} is not refused, because neither the browser redirect nor Paymob's sample has it.
+     */
+    private boolean isPaid(JsonNode reply) {
+        if (!isSuccess(reply) || isReversal(reply) || isAuthorisationOnly(reply)) {
+            return false;
+        }
+        return !paymobProperties.isStrictPaidCheck()
+                || (!reply.path("pending").asBoolean(false) && reply.path("is_live").asBoolean(true));
+    }
+
     /** A refund or void, or a payment since refunded or voided: never grounds to mark an order paid. */
     private static boolean isReversal(JsonNode reply) {
         return reply.path("is_refund").asBoolean(false) || reply.path("is_void").asBoolean(false)
@@ -1489,13 +1795,31 @@ public class PaymentService {
         return pending ? "pending" : "failed";
     }
 
+    /**
+     * INSERT-first idempotency guard. Attempts to claim {@code eventKey} in the
+     * processed-events ledger. Returns {@code true} if the claim succeeded (this
+     * is the first time we see the event), {@code false} if the row already
+     * exists — i.e. the event is a duplicate/replay and must be skipped.
+     *
+     * The claim lives in the caller's transaction, so two concurrently-delivered copies
+     * serialize on it and a failed delivery rolls its claim back for Paymob's retry.
+     */
     private boolean reserveEventKey(String eventKey) {
-        try {
-            processedWebhookEventRepo.saveAndFlush(new ProcessedWebhookEvent(eventKey));
-            return true;
-        } catch (DataIntegrityViolationException dup) {
-            return false;
-        }
+        return processedWebhookEventRepo.claim(UUID.randomUUID(), eventKey, Instant.now()) == 1;
+    }
+
+    /**
+     * What is kept of a delivery that failed its signature. Anyone can post here, so the body itself
+     * stays out of the audit table: a hash still identifies a repeat, and these rows age out after
+     * {@code webhook.rejected-retention-days}, unlike the genuine ones.
+     */
+    private String rejectedDelivery(String rawPayload, String sourceIp) {
+        ObjectNode summary = objectMapper.createObjectNode();
+        summary.put("rejected", true);
+        summary.put("sha256", PaymobHmacValidator.sha256Hex(rawPayload));
+        summary.put("bytes", rawPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
+        summary.put("source", sourceIp);
+        return summary.toString();
     }
 
     private void saveWebhookEvent(PaymentProvider provider, PaymentTransaction tx, String txnId, boolean hmac, String payload, String error) {
@@ -1511,6 +1835,12 @@ public class PaymentService {
         webhookEventRepo.save(event);
     }
 
+    /** {@code order.id}, the one identifier of a Paymob order that its HMAC covers. */
+    private static Long signedOrderId(JsonNode obj) {
+        return obj.path("order").isObject() && obj.path("order").hasNonNull("id")
+                ? obj.path("order").path("id").asLong() : null;
+    }
+
     private PaymentTransaction resolveTransactionFromPayload(JsonNode root) {
         JsonNode obj = root.has("obj") ? root.get("obj") : root;
         PaymentTransaction found = findAttemptByGatewayReferences(obj);
@@ -1518,8 +1848,7 @@ public class PaymentService {
             String intentionId = root.path("intention_id").asText(null);
             found = intentionId == null ? null : transactionRepo.findByIntentionId(intentionId).orElse(null);
         }
-        Long signedOrderId = obj.path("order").isObject() && obj.path("order").hasNonNull("id")
-                ? obj.path("order").path("id").asLong() : null;
+        Long signedOrderId = signedOrderId(obj);
         if (found != null && found.getPaymobOrderId() != null && signedOrderId != null
                 && !found.getPaymobOrderId().equals(signedOrderId)) return null;
         if (found != null && (found.getPaymobOrderId() == null || signedOrderId == null)) {
@@ -1603,9 +1932,12 @@ public class PaymentService {
     }
 
     private void applyWebhookToTransaction(PaymentTransaction tx, JsonNode obj, Long paymobTxnId) {
-        tx.setPaymobTransactionId(paymobTxnId);
-
         boolean success = obj.has("success") && obj.get("success").asBoolean();
+        if (success && !isPaid(obj)) {
+            // Not paid, and not declined either, so it must not reach the FAILED branch below.
+            return;
+        }
+        tx.setPaymobTransactionId(paymobTxnId);
 
         // A successful callback moves money, so it is the one that must prove it belongs here.
         // A failure or pending callback is applied as-is: refusing to record a failure would leave

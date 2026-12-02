@@ -8,9 +8,12 @@ import java.time.Instant;
 import java.util.UUID;
 
 /**
- * Append-only raw log of every Paymob webhook callback.
+ * Append-only raw log of every signed Paymob webhook callback.
  * Rule: store first, process second.
- * Never delete rows — they are the audit trail for disputes and reconciliation.
+ * Never delete these rows — they are the audit trail for disputes and reconciliation.
+ *
+ * <p>A delivery that failed its signature is the exception. Anyone can post one, so it keeps only a
+ * hash, size, source and time, and {@code WebhookEventRetentionJob} deletes it after a while.
  */
 @Entity
 @Table(name = "payment_webhook_events", indexes = {
@@ -41,7 +44,7 @@ public class PaymentWebhookEvent {
     @Column(name = "provider_txn_id", length = 100)
     private String providerTxnId;
 
-    // If false: log the row but never update the transaction; alert on this
+    // If false: the row is a summary of a rejected delivery and never updates the transaction
     @Column(name = "hmac_valid", nullable = false)
     private boolean hmacValid;
 

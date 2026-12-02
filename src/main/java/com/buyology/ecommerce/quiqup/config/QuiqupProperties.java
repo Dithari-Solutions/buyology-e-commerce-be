@@ -21,12 +21,14 @@ import org.springframework.stereotype.Component;
 public class QuiqupProperties {
 
     /**
-     * Refuse to start with signature enforcement switched on and no secret to enforce with.
+     * Refuse to start with signature enforcement switched on and no secret to enforce with, or with
+     * dispatch on and no secret.
      *
-     * <p>That combination used to be the most dangerous configuration available: verification
-     * cannot run without a secret, so every delivery — forged ones included — was accepted, while
-     * the admin config page reported enforcement as on. Failing at startup makes the
-     * misconfiguration loud, in the same spirit as the JWT-secret and CORS-allowlist checks. Only
+     * <p>Enforcement without a secret used to be the most dangerous configuration available:
+     * verification cannot run without one, so every delivery — forged ones included — was accepted,
+     * while the admin config page reported enforcement as on. And with dispatch on, only a verified
+     * delivery may move an order, so no secret means no courier update ever lands. Failing at startup
+     * makes either one loud, in the same spirit as the JWT-secret and CORS-allowlist checks. Only
      * checked when the module is enabled, so a deployment with Quiqup switched off is unaffected.
      */
     @jakarta.annotation.PostConstruct
@@ -45,6 +47,14 @@ public class QuiqupProperties {
             org.slf4j.LoggerFactory.getLogger(QuiqupProperties.class).warn(
                     "[QUIQUP] quiqup.cancel.enabled is FALSE while dispatch is on: cancelling a "
                     + "dispatched order will refund the customer and leave the courier collecting.");
+        }
+        if (enabled && dispatch.isEnabled() && (webhookSecret == null || webhookSecret.isBlank())) {
+            throw new IllegalStateException(
+                    "quiqup.dispatch.enabled is true but quiqup.webhook-secret is blank. Only a delivery "
+                    + "whose signature verified may move an order, so without the secret no courier "
+                    + "update would ever land. Set QUIQUP_WEBHOOK_SECRET (from GET "
+                    + "/subscriptions/{id}/secret on the subscription for THIS environment), or set "
+                    + "QUIQUP_DISPATCH_ENABLED=false.");
         }
         if (enabled && webhookRequireSignature && (webhookSecret == null || webhookSecret.isBlank())) {
             throw new IllegalStateException(
@@ -84,14 +94,27 @@ public class QuiqupProperties {
     private String webhookSecret;
 
     /**
-     * Reject a delivery whose signature does not verify, instead of only recording the result.
+     * Answer 401 to a delivery that did not verify, even with dispatch off.
      *
-     * <p>Defaults to false so signature verification can be observed against real deliveries before
-     * it is allowed to drop them. Flip it to true once the admin Webhooks tab shows deliveries
-     * arriving with a valid signature; until at least one has verified, a true here would silently
-     * discard every real event.
+     * <p>This no longer decides whether an event may touch an order: only a verified delivery ever
+     * does, whatever this says, and with dispatch on every other delivery is answered 401 anyway so
+     * Quiqup shows it as failed and it can be replayed. What is left is the module-on, dispatch-off
+     * case, where deliveries are only being watched: false answers 200 so a trial can observe
+     * signatures without Quiqup retrying. Defaults to false for that reason.
      */
     private boolean webhookRequireSignature = false;
+
+    /**
+     * How far a verified delivery's timestamp may be from now, in seconds, before it is refused as a
+     * replay. Zero turns the check off.
+     *
+     * <p>Three days on purpose. Quiqup's retry schedule is unknown and so is whether a retry or a
+     * replay from their delivery-logs keeps its first timestamp, so a tight window could refuse a
+     * genuine late update for ever. The cost of a wide one is small: a body is signed, so a replay
+     * can only repeat an event for its own order, which the order's status guards then ignore. To
+     * replay something older from Quiqup's logs, raise this for the replay and lower it again.
+     */
+    private long webhookMaxAgeSeconds = 259_200;
 
     /**
      * Shared secret sent back to us in a custom header on every webhook delivery, configured on the
@@ -329,6 +352,8 @@ public class QuiqupProperties {
     public void setWebhookRequireSignature(boolean webhookRequireSignature) {
         this.webhookRequireSignature = webhookRequireSignature;
     }
+    public long getWebhookMaxAgeSeconds() { return webhookMaxAgeSeconds; }
+    public void setWebhookMaxAgeSeconds(long webhookMaxAgeSeconds) { this.webhookMaxAgeSeconds = webhookMaxAgeSeconds; }
     public String getWebhookToken() { return webhookToken; }
     public void setWebhookToken(String webhookToken) { this.webhookToken = webhookToken; }
     public String getWebhookTokenHeader() { return webhookTokenHeader; }

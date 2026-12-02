@@ -44,6 +44,7 @@ class TokenServiceTest {
         RolePermissionRepository rolePermRepo = mock(RolePermissionRepository.class);
         UserPermissionRepository userPermRepo = mock(UserPermissionRepository.class);
         when(refreshRepo.save(any(RefreshToken.class))).thenAnswer(i -> i.getArgument(0));
+        RefreshTokenRows.behaveLikeTheTable(refreshRepo);
 
         svc = new TokenService(refreshRepo, roleRepo, rolePermRepo, userPermRepo,
                 SECRET, "buyology-ecommerce-service", 15, 7, true, GRACE_SECONDS);

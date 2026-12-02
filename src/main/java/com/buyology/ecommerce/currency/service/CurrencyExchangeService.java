@@ -13,8 +13,11 @@ import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Currency;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 
 /**
  * Fetches live exchange rates from open.er-api.com (free, no API key,
@@ -49,6 +52,41 @@ public class CurrencyExchangeService {
      */
     private static final Duration FAILURE_BACKOFF = Duration.ofSeconds(60);
 
+    /**
+     * Largest amount this service will convert, in any currency, either sign.
+     *
+     * <p>{@code GET /api/currency/convert} is public and hands us a client-parsed BigDecimal.
+     * "1e500000000" parses instantly, because BigDecimal only stores the exponent, and then
+     * {@code setScale} expands it to half a billion digits on the request thread. A handful of those
+     * pins every core and fails the health checks, with no account needed. No basket, payout or
+     * revenue report comes near this figure, even in rupees.
+     */
+    private static final BigDecimal MAX_AMOUNT = new BigDecimal("1000000000000");
+
+    /**
+     * Most decimal places accepted: the same attack from the other side, since "1e-500000000" costs
+     * as much to round away as its opposite does to expand.
+     *
+     * <p>Far above what a price needs, on purpose. Web and mobile send {@code String(number)}, so a
+     * basket summed in JavaScript arrives as 59.97000000000001, and any residue is written like
+     * 1.1102230246251565e-16; internal callers pass computed values. Those are real checkouts, and
+     * rounding this many digits costs nothing, so a tight limit would refuse customers and buy
+     * nothing. Only the decimal side needs a limit: above the decimal point the ceiling does the work.
+     */
+    private static final int MAX_AMOUNT_SCALE = 64;
+
+    /**
+     * Codes that may reach a cache or the provider: every ISO 4217 currency the JDK knows.
+     *
+     * <p>Without this any junk {@code from} value was a live call to the provider and a new entry
+     * in maps that are never trimmed. It is the full ISO list rather than today's markets because
+     * stores and B2B countries are added from the dashboard, and a market must not start failing
+     * here for want of a code change. A few hundred codes is what keeps the maps bounded.
+     */
+    private static final Set<String> KNOWN_CURRENCIES = Currency.getAvailableCurrencies().stream()
+            .map(Currency::getCurrencyCode)
+            .collect(Collectors.toUnmodifiableSet());
+
     private final RestClient restClient;
     private final Map<String, CachedRates> rateCache = new ConcurrentHashMap<>();
     /** Last successfully fetched rates per base currency, kept beyond the cache TTL. */
@@ -80,17 +118,35 @@ public class CurrencyExchangeService {
     /**
      * Converts an amount from one currency to another using live exchange rates.
      * Returns the original amount unchanged if currencies are the same or inputs are null.
-     * Throws IllegalStateException only if no live rate can be obtained and no
-     * sufficiently fresh last-known-good rate exists, to avoid silently charging
-     * in the wrong currency.
+     * Throws IllegalStateException if a code is not a real currency, or if no live rate can be
+     * obtained and no sufficiently fresh last-known-good rate exists, to avoid silently charging
+     * in the wrong currency. Throws IllegalArgumentException for an amount outside
+     * {@link #MAX_AMOUNT} or {@link #MAX_AMOUNT_SCALE}.
      */
     public BigDecimal convert(BigDecimal amount, String fromCurrency, String toCurrency) {
         if (amount == null) return null;
+        // Before the shortcuts below: a same-currency call hands the amount straight back to a
+        // caller that may do its own arithmetic on it.
+        requireConvertible(amount);
         if (fromCurrency == null || toCurrency == null) return amount;
         if (fromCurrency.equalsIgnoreCase(toCurrency)) return amount;
 
-        BigDecimal rate = getRate(fromCurrency.toUpperCase(), toCurrency.toUpperCase());
+        String from = fromCurrency.toUpperCase();
+        String to = toCurrency.toUpperCase();
+        if (!KNOWN_CURRENCIES.contains(from) || !KNOWN_CURRENCIES.contains(to)) {
+            // The same failure an unknown code always ended in, minus the call to the provider.
+            throw new IllegalStateException("No FX rate available for that currency");
+        }
+
+        BigDecimal rate = getRate(from, to);
         return amount.multiply(rate).setScale(2, RoundingMode.HALF_UP);
+    }
+
+    /** Scale first: comparing against a value with an absurd scale is itself the slow path. */
+    private static void requireConvertible(BigDecimal amount) {
+        if (amount.scale() > MAX_AMOUNT_SCALE || amount.abs().compareTo(MAX_AMOUNT) > 0) {
+            throw new IllegalArgumentException("Amount is out of range");
+        }
     }
 
     private BigDecimal getRate(String from, String to) {

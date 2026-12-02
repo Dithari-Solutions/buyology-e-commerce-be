@@ -31,7 +31,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
- * A store's products as a PDF catalogue: Buyology logo header, then one card per product with its
+ * A store's products as a PDF catalogue: Dithari logo header, then one card per product with its
  * key facts, description, product page link and image links — the thumbnail labelled as such.
  *
  * <p>Landscape A4 so the links fit on one line. Images are linked, not embedded: embedding would mean
@@ -69,7 +69,7 @@ public final class StoreProductCatalogPdf {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try {
             PdfWriter.getInstance(doc, out);
-            HeaderFooter footer = new HeaderFooter(new Phrase("Buyology — " + export.storeName() + " products · Page ", FOOTER), true);
+            HeaderFooter footer = new HeaderFooter(new Phrase("Dithari — " + export.storeName() + " products · Page ", FOOTER), true);
             footer.setAlignment(Element.ALIGN_RIGHT);
             footer.setBorder(Rectangle.NO_BORDER);
             doc.setFooter(footer);

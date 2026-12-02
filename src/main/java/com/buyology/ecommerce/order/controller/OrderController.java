@@ -36,12 +36,15 @@ public class OrderController {
     private final B2bCreditOrderService b2bCreditOrderService;
     private final AuthCredentialRepository authCredentialRepository;
     private final com.buyology.ecommerce.order.service.CashOnDeliveryPolicy cashOnDeliveryPolicy;
+    private final com.buyology.ecommerce.cart.service.CartConflictRetry conflictRetry;
 
     public OrderController(OrderService orderService,
                            B2bCreditOrderService b2bCreditOrderService,
                            AuthCredentialRepository authCredentialRepository,
-                           com.buyology.ecommerce.order.service.CashOnDeliveryPolicy cashOnDeliveryPolicy) {
+                           com.buyology.ecommerce.order.service.CashOnDeliveryPolicy cashOnDeliveryPolicy,
+                           com.buyology.ecommerce.cart.service.CartConflictRetry conflictRetry) {
         this.cashOnDeliveryPolicy = cashOnDeliveryPolicy;
+        this.conflictRetry = conflictRetry;
         this.orderService = orderService;
         this.b2bCreditOrderService = b2bCreditOrderService;
         this.authCredentialRepository = authCredentialRepository;
@@ -62,7 +65,7 @@ public class OrderController {
         // authenticated user so one user cannot place orders under another's credential.
         requireOwnedCredential(userId, authCredentialId);
         return ApiResponse.created(
-                orderService.createOrder(userId, authCredentialId, request),
+                conflictRetry.run(() -> orderService.createOrder(userId, authCredentialId, request)),
                 "Order created successfully");
     }
 
@@ -132,7 +135,7 @@ public class OrderController {
             @Valid @RequestBody BuyNowOrderRequest request) {
         requireOwnedCredential(userId, authCredentialId);
         return ApiResponse.created(
-                orderService.createBuyNowOrder(userId, authCredentialId, request),
+                conflictRetry.run(() -> orderService.createBuyNowOrder(userId, authCredentialId, request)),
                 "Order created successfully");
     }
 

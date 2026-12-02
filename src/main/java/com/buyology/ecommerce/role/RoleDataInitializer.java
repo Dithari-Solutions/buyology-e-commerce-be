@@ -53,6 +53,7 @@ public class RoleDataInitializer implements ApplicationRunner {
     private static final String ADMIN = "ADMIN";
     private static final String SUPERADMIN = "SUPERADMIN";
     private static final String SUPPLIER = "SUPPLIER";
+    private static final String DISTRIBUTOR = "DISTRIBUTOR";
 
     // ── Permission code lists per role ─────────────────────────────────────────
 
@@ -113,6 +114,13 @@ public class RoleDataInitializer implements ApplicationRunner {
             PermissionConstants.COURIER_PROFILE_CREATE,
             PermissionConstants.COURIER_PROFILE_UPDATE,
             PermissionConstants.COURIER_PROFILE_DELETE,
+            PermissionConstants.DISTRIBUTOR_VIEW,
+            PermissionConstants.DISTRIBUTOR_MANAGE,
+            PermissionConstants.DISTRIBUTOR_ORDERS,
+            PermissionConstants.DISTRIBUTOR_PAYMENTS,
+            PermissionConstants.DISTRIBUTOR_CATALOG,
+            PermissionConstants.DISTRIBUTOR_PROGRAMME,
+            PermissionConstants.DISTRIBUTOR_SUPPORT,
             PermissionConstants.ERP_READ,
             PermissionConstants.ERP_PRODUCT_IMPORT,
             PermissionConstants.ERP_ORDER_SYNC,
@@ -562,6 +570,13 @@ public class RoleDataInitializer implements ApplicationRunner {
                     "REPAIR",
                     "Manages customer device-repair requests from the repair dashboard",
                     REPAIR_PERMISSIONS),
+            // Distributor team members (distributor dashboard). No staff permission at all: what a member
+            // may do is their company role (owner, buyer, finance, logistics), checked by DistributorAccess.
+            // Holding a role makes the account privileged, so it signs in with two-factor authentication.
+            new RoleDefinition(
+                    "DISTRIBUTOR",
+                    "Distributor team member: distributor dashboard only, no staff access",
+                    List.of()),
             new RoleDefinition(
                     "SUPERADMIN",
                     "Full access to all modules and operations",
@@ -642,6 +657,8 @@ public class RoleDataInitializer implements ApplicationRunner {
         // meant to stop at the supplier portal. Handing them the operational ADMIN role would silently
         // promote every supplier to a full dashboard admin.
         Set<UUID> suppliers = new HashSet<>(userRoleRepository.findUserIdsByRoleName(SUPPLIER));
+        // Distributor members are user-type ADMIN accounts too, and just as far from being staff.
+        suppliers.addAll(userRoleRepository.findUserIdsByRoleName(DISTRIBUTOR));
 
         int granted = 0;
         int page = 0;

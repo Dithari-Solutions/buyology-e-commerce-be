@@ -16,6 +16,9 @@ public class PartnershipRequest {
     @Column(name="email_attempts", nullable=false) private int emailAttempts;
     @Column(name="next_email_attempt", nullable=false) private Instant nextEmailAttempt;
     @Column(length=2) private String market;
+    /** SHA-256 of the lower-cased contact email: enough to limit confirmations per address, nothing more. */
+    @Column(name="contact_email_hash", length=64) private String contactEmailHash;
+    @Column(name="email_sent_at") private Instant emailSentAt;
     public UUID getId() { return id; }
     public String getMarket() { return market; }
     public String getPayload() { return payload; }
@@ -29,4 +32,8 @@ public class PartnershipRequest {
     public int getEmailAttempts() { return emailAttempts; }
     public void setEmailAttempts(int attempts) { this.emailAttempts=attempts; }
     public void setNextEmailAttempt(Instant next) { this.nextEmailAttempt=next; }
+    public String getContactEmailHash() { return contactEmailHash; }
+    public void setContactEmailHash(String hash) { this.contactEmailHash=hash; }
+    public Instant getEmailSentAt() { return emailSentAt; }
+    public void setEmailSentAt(Instant sentAt) { this.emailSentAt=sentAt; }
 }

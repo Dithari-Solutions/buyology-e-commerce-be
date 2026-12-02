@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.buyology.ecommerce.auth.domain.AuthCredentials;
 import com.buyology.ecommerce.auth.dto.MfaCodeRequest;
+import com.buyology.ecommerce.auth.dto.MfaCurrentCodeRequest;
 import com.buyology.ecommerce.auth.dto.MfaEnrollStartResponse;
 import com.buyology.ecommerce.auth.dto.MfaStatusResponse;
 import com.buyology.ecommerce.auth.dto.MfaTicketRequest;
@@ -93,7 +94,7 @@ public class MfaController {
     @PreAuthorize("isAuthenticated()")
     @PostMapping("/recovery-codes/regenerate")
     public ResponseEntity<ApiResponse<List<String>>> regenerateRecoveryCodes(
-            @Valid @RequestBody MfaCodeRequest request) {
+            @Valid @RequestBody MfaCurrentCodeRequest request) {
         return mfaService.regenerateRecoveryCodes(SecurityUtils.currentUserId(), request.getCode());
     }
 

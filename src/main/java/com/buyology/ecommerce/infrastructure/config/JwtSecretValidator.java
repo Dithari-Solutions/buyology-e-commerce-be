@@ -4,6 +4,12 @@ import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.Set;
+
 /**
  * Fails application startup if the JWT signing secret is missing, too weak, or
  * matches the value that was previously committed to source control. This makes
@@ -13,10 +19,13 @@ import org.springframework.context.annotation.Configuration;
 @Configuration
 public class JwtSecretValidator {
 
-    // The secret that used to ship as a default in application.properties.
-    // It is now considered compromised and is rejected outright.
-    private static final String LEAKED_SECRET =
-            "4b8c2c2d7c0c4b7f5d91e9d4c83e1a4f6c7d3a9b5e2f1c0d8a6b7e4f9c2d1a3e";
+    /**
+     * SHA-256 (hex) of each retired secret, never the secret itself. The one that used to ship as a
+     * default in application.properties sat here in plain text, which put it in every image and every
+     * clone of HEAD. Its hash is enough to refuse it.
+     */
+    static final Set<String> RETIRED_SECRET_SHA256 = Set.of(
+            "f65911e8c635725d31efe12007c38775b467f706a60113490337a6fcd5988b23");
 
     @Value("${jwt.secret:}")
     private String jwtSecret;
@@ -31,9 +40,22 @@ public class JwtSecretValidator {
             throw new IllegalStateException(
                     "JWT_SECRET is too short (" + jwtSecret.length() + " chars). Use at least 32 characters.");
         }
-        if (LEAKED_SECRET.equals(jwtSecret.trim())) {
+        if (isRetired(jwtSecret, RETIRED_SECRET_SHA256)) {
             throw new IllegalStateException(
                     "JWT_SECRET matches the previously committed (compromised) value. Rotate it immediately.");
+        }
+    }
+
+    static boolean isRetired(String secret, Set<String> retiredHashes) {
+        return retiredHashes.contains(sha256Hex(secret.trim()));
+    }
+
+    static String sha256Hex(String value) {
+        try {
+            return HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is not available", e);
         }
     }
 }

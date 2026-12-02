@@ -80,7 +80,7 @@ public class RevenueService {
         // Courier return-pickup fees are platform-level delivery revenue (settlement currency).
         Map<String, BigDecimal> deliveryFees = bucketMap(
                 paymentTransactionRepository.courierFeeRevenueBuckets(period.getTruncUnit(), fromI, toI));
-        return buildReport(period, window[0], window[1], "Buyology", rows, refunds, orders, deliveryFees);
+        return buildReport(period, window[0], window[1], "Dithari", rows, refunds, orders, deliveryFees);
     }
 
     public RevenueReportResponse supplierReport(UUID supplierId, RevenuePeriod period, LocalDate from, LocalDate to) {

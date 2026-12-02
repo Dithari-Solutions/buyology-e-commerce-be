@@ -20,9 +20,14 @@ import org.springframework.beans.factory.annotation.Value;
 import com.buyology.ecommerce.user.repository.UserRepository;
 import org.springframework.web.client.HttpClientErrorException;
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
+import com.buyology.ecommerce.common.exception.ErrorReference;
 
 @Service
 public class GoogleOAuthService {
+
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(GoogleOAuthService.class);
+
+    private static final String TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo?id_token={idToken}";
 
     @Value("${google.client-id}")
     private String clientId;
@@ -64,8 +69,10 @@ public class GoogleOAuthService {
         }
         Map<String, Object> claims;
         try {
-            ResponseEntity<Map> resp = restTemplate.getForEntity(
-                    "https://oauth2.googleapis.com/tokeninfo?id_token=" + idToken, Map.class);
+            // A URI variable, never concatenation. RestTemplate reports the string it is given as the
+            // uri tag of its client metrics, so the concatenated form published customers' ID tokens
+            // on /actuator/prometheus. It also let a crafted value add parameters of its own.
+            ResponseEntity<Map> resp = restTemplate.getForEntity(TOKENINFO_URL, Map.class, idToken);
             @SuppressWarnings("unchecked")
             Map<String, Object> body = resp.getBody() == null ? Map.of() : resp.getBody();
             claims = body;
@@ -141,8 +148,9 @@ public class GoogleOAuthService {
 
             tokenResponse = response.getBody();
         } catch (HttpClientErrorException e) {
-            String body = e.getResponseBodyAsString();
-            throw new IllegalArgumentException("Google OAuth failed: " + body);
+            String reference = ErrorReference.next();
+            log.error("Google token exchange failed [ref {}]: {}", reference, e.getResponseBodyAsString());
+            throw new IllegalArgumentException("Google sign-in failed. Reference: " + reference);
         }
 
         String accessToken = (String) tokenResponse.get("access_token");

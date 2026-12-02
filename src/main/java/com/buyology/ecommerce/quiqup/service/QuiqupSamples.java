@@ -32,12 +32,12 @@ public class QuiqupSamples {
     private static final String ON_DEMAND = """
         {
           "kind": "partner_4hr",
-          "notes": "Buyology sandbox test — on-demand",
+          "notes": "Dithari sandbox test — on-demand",
           "payment_mode": "pre_paid",
           "payment_amount": 0,
           "partner_order_id": "TEST-OD-0001",
           "origin": {
-            "contact_name": "Buyology Store",
+            "contact_name": "Dithari Store",
             "contact_phone": "+971500000001",
             "notes": "Collect from front desk",
             "address": {
@@ -70,12 +70,12 @@ public class QuiqupSamples {
     private static final String ECOMMERCE = """
         {
           "kind": "partner_next_day",
-          "notes": "Buyology sandbox test — ecommerce",
+          "notes": "Dithari sandbox test — ecommerce",
           "payment_mode": "pre_paid",
           "payment_amount": 0,
           "partner_order_id": "TEST-EC-0001",
           "origin": {
-            "contact_name": "Buyology Store",
+            "contact_name": "Dithari Store",
             "contact_phone": "+971500000001",
             "notes": "Collect from front desk",
             "address": {

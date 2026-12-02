@@ -7,6 +7,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -39,6 +40,10 @@ public interface UserRoleRepository extends JpaRepository<UserRole, UserRoleId> 
     /** Distinct user IDs holding any of the given role names (e.g. PROCUREMENT + SUPERADMIN). */
     @Query("SELECT DISTINCT ur.id.userId FROM UserRole ur JOIN ur.role r WHERE r.name IN :roleNames")
     List<UUID> findUserIdsByRoleNameIn(@Param("roleNames") Set<String> roleNames);
+
+    /** {@code [userId, roleName]} for every role these users hold: one query for a whole page of actors. */
+    @Query("SELECT ur.id.userId, r.name FROM UserRole ur JOIN ur.role r WHERE ur.id.userId IN :userIds")
+    List<Object[]> findUserIdAndRoleNameByUserIdIn(@Param("userIds") Collection<UUID> userIds);
 
     long countByIdRoleId(UUID roleId);
 

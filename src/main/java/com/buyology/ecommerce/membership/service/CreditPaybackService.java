@@ -2,7 +2,9 @@ package com.buyology.ecommerce.membership.service;
 
 import com.buyology.ecommerce.common.response.ApiResponse;
 import com.buyology.ecommerce.currency.service.CurrencyExchangeService;
+import com.buyology.ecommerce.membership.domain.CreditPaybackAttempt;
 import com.buyology.ecommerce.membership.domain.CreditUsage;
+import com.buyology.ecommerce.membership.repository.CreditPaybackAttemptRepository;
 import com.buyology.ecommerce.membership.repository.CreditUsageRepository;
 import com.buyology.ecommerce.payment.config.PaymobProperties;
 import com.buyology.ecommerce.payment.domain.PaymentProvider;
@@ -35,8 +37,9 @@ import java.util.UUID;
  *      {@code merchant_order_id = "CRED-<usageId>"} and return the clientSecret.
  *   2. Member redirects to Paymob; on success Paymob hits the existing webhook.
  *   3. {@link com.buyology.ecommerce.payment.service.PaymentService#handleWebhook}
- *      detects the {@code CRED-} prefix and calls {@link #markPaid}, which
- *      re-credits the wallet and closes the usage.
+ *      matches the signed Paymob order id to the attempt stored here, confirms the
+ *      amount with Paymob and calls {@link #markPaid}, which re-credits the wallet
+ *      and closes the usage.
  */
 @Service
 public class CreditPaybackService {
@@ -46,6 +49,7 @@ public class CreditPaybackService {
     private static final String PAYMOB_CURRENCY = "AED";
 
     private final CreditUsageRepository usageRepository;
+    private final CreditPaybackAttemptRepository attemptRepository;
     private final WalletService walletService;
     private final CurrencyExchangeService currencyExchangeService;
     private final PaymentProviderRepository providerRepository;
@@ -56,6 +60,7 @@ public class CreditPaybackService {
 
     public CreditPaybackService(
             CreditUsageRepository usageRepository,
+            CreditPaybackAttemptRepository attemptRepository,
             WalletService walletService,
             CurrencyExchangeService currencyExchangeService,
             PaymentProviderRepository providerRepository,
@@ -64,6 +69,7 @@ public class CreditPaybackService {
             ObjectMapper objectMapper,
             PaymobProperties paymobProperties) {
         this.usageRepository = usageRepository;
+        this.attemptRepository = attemptRepository;
         this.walletService = walletService;
         this.currencyExchangeService = currencyExchangeService;
         this.providerRepository = providerRepository;
@@ -83,6 +89,9 @@ public class CreditPaybackService {
         }
         if (usage.getStatus() == CreditUsage.Status.PAID) {
             return ApiResponse.failure(HttpStatus.CONFLICT, "Already paid");
+        }
+        if (usage.getStatus() == CreditUsage.Status.REVERSED) {
+            return ApiResponse.failure(HttpStatus.CONFLICT, "Nothing to pay");
         }
 
         BigDecimal outstanding = usage.getAmount()
@@ -162,6 +171,13 @@ public class CreditPaybackService {
 
         usage.setPaymobIntentionId(intention.intentionId());
         usageRepository.save(usage);
+        if (intention.paymobOrderId() != null) {
+            attemptRepository.save(new CreditPaybackAttempt(usage.getId(), intention.paymobOrderId(),
+                    merchantOrderId, amountCents, PAYMOB_CURRENCY));
+        } else {
+            // Not fatal: the callback can still be proven from Paymob's own record.
+            log.warn("[PAYBACK] Paymob returned no order id for usage {}", usage.getId());
+        }
 
         String checkoutUrl = provider.getBaseUrl()
                 + "/unifiedcheckout/?publicKey=" + provider.getPublicKey()
@@ -178,13 +194,20 @@ public class CreditPaybackService {
     }
 
     /**
-     * Called from PaymentService.handleWebhook when {@code merchant_order_id} starts with
-     * {@link #MERCHANT_ID_PREFIX}. Re-credits the wallet, bumps paidAmount, and closes the
-     * usage when paid in full.
+     * Called from PaymentService.handleWebhook once Paymob has confirmed a repayment. Re-credits
+     * the wallet, bumps paidAmount, and closes the usage when paid in full.
+     *
+     * <p>Credit stops at what is outstanding, and a usage that is closed or reversed takes none: the
+     * wallet is spendable money, so paying more than is owed must not turn into a balance. Any money
+     * left over needs a person, and is logged as such.
+     *
+     * @param merchantOrderId the reference from our stored attempt or from Paymob's own record,
+     *                        never the one on a callback, which Paymob does not sign
+     * @return what was credited, in the usage's currency; zero when nothing was
      */
     @Transactional
-    public void markPaid(String merchantOrderId, BigDecimal paidAmountAed) {
-        if (merchantOrderId == null || !merchantOrderId.startsWith(MERCHANT_ID_PREFIX)) return;
+    public BigDecimal markPaid(String merchantOrderId, BigDecimal paidAmountAed) {
+        if (merchantOrderId == null || !merchantOrderId.startsWith(MERCHANT_ID_PREFIX)) return BigDecimal.ZERO;
         UUID usageId;
         try {
             // Reference is "CRED-<usageId>" optionally followed by "-<uniqueness suffix>";
@@ -194,16 +217,18 @@ public class CreditPaybackService {
             usageId = UUID.fromString(rest);
         } catch (IllegalArgumentException e) {
             log.warn("[PAYBACK] Bad usage id in merchantOrderId {}", merchantOrderId);
-            return;
+            return BigDecimal.ZERO;
         }
-        CreditUsage usage = usageRepository.findById(usageId).orElse(null);
+        CreditUsage usage = usageRepository.findWithLockById(usageId).orElse(null);
         if (usage == null) {
             log.warn("[PAYBACK] No CreditUsage found for id {}", usageId);
-            return;
+            return BigDecimal.ZERO;
         }
-        if (usage.getStatus() == CreditUsage.Status.PAID) {
-            log.info("[PAYBACK] Usage {} already paid — ignoring webhook", usageId);
-            return;
+        if (usage.getStatus() == CreditUsage.Status.PAID
+                || usage.getStatus() == CreditUsage.Status.REVERSED) {
+            log.error("[PAYBACK] Usage {} is {} but {} AED more was paid at Paymob ({}); it needs a "
+                    + "person", usageId, usage.getStatus(), paidAmountAed, merchantOrderId);
+            return BigDecimal.ZERO;
         }
 
         // paidAmountAed is in AED; convert back to wallet currency for the ledger
@@ -212,8 +237,15 @@ public class CreditPaybackService {
                 : currencyExchangeService.convert(paidAmountAed, PAYMOB_CURRENCY, usage.getCurrency())
                         .setScale(2, RoundingMode.HALF_UP);
 
-        BigDecimal newPaid = (usage.getPaidAmount() != null ? usage.getPaidAmount() : BigDecimal.ZERO)
-                .add(paidInWalletCcy);
+        BigDecimal alreadyPaid = usage.getPaidAmount() != null ? usage.getPaidAmount() : BigDecimal.ZERO;
+        BigDecimal outstanding = usage.getAmount().subtract(alreadyPaid).max(BigDecimal.ZERO);
+        BigDecimal credited = paidInWalletCcy.min(outstanding);
+        if (credited.compareTo(paidInWalletCcy) < 0) {
+            log.error("[PAYBACK] Usage {} owed {} {} but {} was paid ({}); the excess needs a person",
+                    usageId, outstanding, usage.getCurrency(), paidInWalletCcy, merchantOrderId);
+        }
+
+        BigDecimal newPaid = alreadyPaid.add(credited);
         usage.setPaidAmount(newPaid);
 
         if (newPaid.compareTo(usage.getAmount()) >= 0) {
@@ -227,11 +259,12 @@ public class CreditPaybackService {
         // Re-credit the wallet so the member can spend the credit again
         walletService.addCredit(
                 usage.getUserId(),
-                paidInWalletCcy,
+                credited,
                 "Credit repayment for usage " + usage.getId(),
                 "PAYMOB:" + merchantOrderId);
 
         log.info("[PAYBACK] Usage {} marked {} (paid {} {})",
-                usage.getId(), usage.getStatus(), paidInWalletCcy, usage.getCurrency());
+                usage.getId(), usage.getStatus(), credited, usage.getCurrency());
+        return credited;
     }
 }

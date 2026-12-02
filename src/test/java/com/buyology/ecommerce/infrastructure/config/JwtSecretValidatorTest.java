@@ -3,13 +3,12 @@ package com.buyology.ecommerce.infrastructure.config;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.util.Set;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 /** Ensures the app refuses to boot with a missing/weak/compromised JWT secret. */
 class JwtSecretValidatorTest {
-
-    private static final String LEAKED =
-            "4b8c2c2d7c0c4b7f5d91e9d4c83e1a4f6c7d3a9b5e2f1c0d8a6b7e4f9c2d1a3e";
 
     private JwtSecretValidator withSecret(String secret) {
         JwtSecretValidator v = new JwtSecretValidator();
@@ -29,9 +28,22 @@ class JwtSecretValidatorTest {
     }
 
     @Test
-    void rejectsTheLeakedCommittedSecret() {
-        assertThrows(IllegalStateException.class, () -> withSecret(LEAKED).validate());
-        assertThrows(IllegalStateException.class, () -> withSecret("  " + LEAKED + "  ").validate());
+    void rejectsARetiredSecretByItsHashEvenWithSpacesAround() {
+        // The retired value itself is not in the repository any more, only its hash. A stand-in shows
+        // the comparison works, including the trim.
+        String standIn = "a-retired-secret-that-somebody-committed-0123456789";
+        Set<String> retired = Set.of(JwtSecretValidator.sha256Hex(standIn));
+
+        assertTrue(JwtSecretValidator.isRetired(standIn, retired));
+        assertTrue(JwtSecretValidator.isRetired("  " + standIn + "  ", retired));
+        assertFalse(JwtSecretValidator.isRetired(standIn + "x", retired));
+    }
+
+    @Test
+    void theRetiredListHoldsHashesNotSecrets() {
+        assertFalse(JwtSecretValidator.RETIRED_SECRET_SHA256.isEmpty());
+        JwtSecretValidator.RETIRED_SECRET_SHA256.forEach(hash ->
+                assertTrue(hash.matches("[0-9a-f]{64}"), "a SHA-256 in hex, never the secret itself"));
     }
 
     @Test

@@ -109,7 +109,7 @@ public class NewsletterService {
 
         if (image != null && !image.isEmpty()) {
             FileValidationUtils.validateImage(image);
-            String key = "news/" + UUID.randomUUID() + "/" + image.getOriginalFilename();
+            String key = "news/" + UUID.randomUUID() + "/" + FileValidationUtils.sanitizeFilename(image.getOriginalFilename());
             // Capture the returned key — watermarking may change the extension (e.g. WebP→PNG).
             String storedKey = contaboObjectService.uploadFile(key, image);
             article.setImageKey(storedKey);
@@ -121,7 +121,7 @@ public class NewsletterService {
                 if (g == null || g.isEmpty()) continue;
                 FileValidationUtils.validateImage(g);
                 keys.add(contaboObjectService.uploadFile(
-                        "news/" + UUID.randomUUID() + "/" + g.getOriginalFilename(), g));
+                        "news/" + UUID.randomUUID() + "/" + FileValidationUtils.sanitizeFilename(g.getOriginalFilename()), g));
             }
             if (!keys.isEmpty()) article.setGalleryKeys(String.join("\n", keys));
         }
@@ -195,7 +195,7 @@ public class NewsletterService {
         if (image != null && !image.isEmpty()) {
             FileValidationUtils.validateImage(image);
             article.setImageKey(contaboObjectService.uploadFile(
-                    "news/" + UUID.randomUUID() + "/" + image.getOriginalFilename(), image));
+                    "news/" + UUID.randomUUID() + "/" + FileValidationUtils.sanitizeFilename(image.getOriginalFilename()), image));
         }
 
         if (gallery != null && !gallery.isEmpty()) {
@@ -204,7 +204,7 @@ public class NewsletterService {
                 if (g == null || g.isEmpty()) continue;
                 FileValidationUtils.validateImage(g);
                 keys.add(contaboObjectService.uploadFile(
-                        "news/" + UUID.randomUUID() + "/" + g.getOriginalFilename(), g));
+                        "news/" + UUID.randomUUID() + "/" + FileValidationUtils.sanitizeFilename(g.getOriginalFilename()), g));
             }
             // Supplying a gallery REPLACES the old one; that is what "choose these images" means.
             if (!keys.isEmpty()) article.setGalleryKeys(String.join("\n", keys));

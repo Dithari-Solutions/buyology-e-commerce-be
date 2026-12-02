@@ -163,10 +163,16 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(com.buyology.ecommerce.payment.exception.PaymentGatewayException.class)
     public ResponseEntity<ApiResponse<Void>> handlePaymentGateway(
             com.buyology.ecommerce.payment.exception.PaymentGatewayException ex) {
-        // The gateway's real reason (already logged in full by PaymobClient) is propagated
-        // here so the client sees a payment-specific message instead of the opaque 500.
-        log.error("Payment gateway error: {}", ex.getMessage());
-        return ApiResponse.failure(HttpStatus.BAD_GATEWAY, ex.getMessage());
+        // A payment-specific message instead of the opaque 500, but not the gateway's own text: that
+        // is for the log, under a reference the shopper can quote. Staff keep it, because the
+        // dashboard is where a wrong id gets told apart from a credentials problem.
+        String reference = ErrorReference.next();
+        log.error("Payment gateway error [ref {}]: {}", reference, ex.getMessage());
+        String message = com.buyology.ecommerce.common.utils.SecurityUtils.isAdmin()
+                ? ex.getMessage() + " (reference " + reference + ")"
+                : "The payment could not be completed. Please try again, and quote reference "
+                        + reference + " if it keeps happening.";
+        return ApiResponse.failure(HttpStatus.BAD_GATEWAY, message);
     }
 
     // ── Missing resource (404) ────────────────────────────────────────────────

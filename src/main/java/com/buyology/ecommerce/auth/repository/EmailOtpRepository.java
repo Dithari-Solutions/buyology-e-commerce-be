@@ -23,6 +23,23 @@ public interface EmailOtpRepository extends JpaRepository<EmailOtp, UUID> {
     Optional<EmailOtp> findTopByEmailAndUsedFalseAndTypeOrderByCreatedAtDesc(
             String email, OtpType type);
 
+    /** The newest code for this email and flow, used or not, which is what the resend cooldown runs from. */
+    Optional<EmailOtp> findTopByEmailAndTypeOrderByCreatedAtDesc(String email, OtpType type);
+
+    /** The newest live code issued to one client, identified by the hash of its signup cookie. */
+    Optional<EmailOtp> findTopByEmailAndUsedFalseAndTypeAndClientNonceHashOrderByCreatedAtDesc(
+            String email, OtpType type, String clientNonceHash);
+
+    /**
+     * Spends one guess on a code, or returns 0 when none are left. One statement, so parallel requests
+     * cannot all read the same count and share a guess: the row lock makes them queue.
+     */
+    @Modifying
+    @Transactional
+    @Query("UPDATE EmailOtp e SET e.attempts = e.attempts + 1 " +
+           "WHERE e.id = :id AND e.used = false AND e.attempts < :maxAttempts")
+    int claimAttempt(@Param("id") UUID id, @Param("maxAttempts") int maxAttempts);
+
     // ── Legacy lookup (kept for backward compat — no new code should call this) ─
 
     Optional<EmailOtp> findTopByEmailAndUsedFalseOrderByCreatedAtDesc(String email);

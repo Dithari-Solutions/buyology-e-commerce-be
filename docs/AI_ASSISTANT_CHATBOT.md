@@ -150,11 +150,17 @@ This is the only public endpoint that spends money per request, so it has its ow
 | Rate limit on `/api/assistant/chat` | 12 req/min per IP | `RateLimitTier.ASSISTANT` |
 | Messages per conversation | 40 | `ASSISTANT_MAX_MESSAGES_PER_CONVERSATION` |
 | New conversations per visitor per day | 20 | `ASSISTANT_MAX_CONVERSATIONS_PER_VISITOR_PER_DAY` |
-| Kill switch | on | `ASSISTANT_ENABLED` (repo variable — no code deploy) |
+| Paid model calls per UTC day, all replicas | 5000 | `ASSISTANT_MAX_MESSAGES_PER_DAY` |
+| Kill switch | on | `ASSISTANT_ENABLED` (backend settings file on the servers, [ops/server-env.md](ops/server-env.md) — no code deploy) |
 
-The rate limit bounds a burst; the two caps bound the daily spend. Unlike `PUBLIC` and `ADMIN`, the
-`ASSISTANT` tier does **not** fail open when Redis is down — failing open there means an anonymous
-caller can spend at the model provider for as long as the outage lasts.
+The rate limit bounds a burst and the two caps keep one visitor from hogging the assistant, but all
+three key on something the caller controls. The daily budget is what bounds the bill. Past it, or
+with Redis down, `/chat` still answers `200`: `reply` is a friendly message in the customer's
+language and `escalate` is `true`, so both clients offer support instead of showing an error. Unlike
+`PUBLIC` and `ADMIN`, the `ASSISTANT` tier does **not** fail open when Redis is down — failing open
+there means an anonymous caller can spend at the model provider for as long as the outage lasts.
+
+The budget counts messages, not money. Set a hard spend limit in the Anthropic console as well.
 
 `/api/assistant/status` is deliberately left in the `PUBLIC` tier: the widget probes it on every page
 load, and sharing the chat bucket would spend a customer's budget on browsing.
@@ -174,6 +180,7 @@ disables the assistant (and the repair and sell estimates, which share it).
 | `ASSISTANT_TIMEOUT_SECONDS` | `45` | A customer is watching this request |
 | `ASSISTANT_MAX_MESSAGES_PER_CONVERSATION` | `40` | 0 disables |
 | `ASSISTANT_MAX_CONVERSATIONS_PER_VISITOR_PER_DAY` | `20` | 0 disables |
+| `ASSISTANT_MAX_MESSAGES_PER_DAY` | `5000` | Paid calls per UTC day across all replicas. 0 disables |
 | `ASSISTANT_KNOWLEDGE_PATH` | — | External knowledge base; blank = the bundled file |
 
 ---

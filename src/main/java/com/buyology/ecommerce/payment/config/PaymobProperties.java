@@ -14,6 +14,23 @@ public class PaymobProperties {
     private String baseUrl;
     private String notificationUrl;  // Paymob will POST transaction webhooks to this URL
     private String redirectionUrl;   // Paymob will redirect the user browser to this URL
+
+    /**
+     * Also refuse a "success" that still reads pending, or that Paymob marks as test mode.
+     *
+     * <p>Off by default, because neither has been checked against a stored genuine payload. If a real
+     * payment method reported success beside pending, this would leave those orders unpaid; and a
+     * test payment on production would stop settling. Turn it on once stored payloads show neither
+     * happens, and off again for any test payment on production.
+     */
+    private boolean strictPaidCheck = false;
+
+    /**
+     * Paymob's numeric id for this merchant account, the {@code owner} field of a callback. Blank
+     * skips the comparison: the value is not in the repo and needs reading from a genuine callback.
+     */
+    private String ownerId;
+
     private Card card = new Card();
     private Method tabby = new Method();
     private Method tamara = new Method();
@@ -56,6 +73,12 @@ public class PaymobProperties {
 
     public String getRedirectionUrl() { return redirectionUrl; }
     public void setRedirectionUrl(String redirectionUrl) { this.redirectionUrl = redirectionUrl; }
+
+    public boolean isStrictPaidCheck() { return strictPaidCheck; }
+    public void setStrictPaidCheck(boolean strictPaidCheck) { this.strictPaidCheck = strictPaidCheck; }
+
+    public String getOwnerId() { return ownerId; }
+    public void setOwnerId(String ownerId) { this.ownerId = ownerId; }
 
     public Card getCard() { return card; }
     public void setCard(Card card) { this.card = card; }

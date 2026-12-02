@@ -201,10 +201,7 @@ public class UserProfileService {
             throw new IllegalArgumentException("Avatar file must not be empty");
         }
 
-        String contentType = file.getContentType();
-        if (contentType == null || !contentType.startsWith("image/")) {
-            throw new IllegalArgumentException("Avatar must be an image file (JPEG, PNG, WebP, etc.)");
-        }
+        FileValidationUtils.CustomerImage checked = FileValidationUtils.inspectCustomerImage(file);
 
         Users user = findUser(userId);
         UserProfiles profile = findOrCreateProfile(user);
@@ -214,9 +211,8 @@ public class UserProfileService {
             try { contaboObjectService.deleteFile(profile.getAvatarUrl()); } catch (Exception ignored) {}
         }
 
-        String extension = resolveExtension(contentType);
-        String key = "users/" + userId + "/avatar/" + userId + extension;
-        contaboObjectService.uploadFile(key, file);
+        String key = "users/" + userId + "/avatar/" + userId + "." + checked.extension();
+        contaboObjectService.uploadFile(key, file, checked.contentType());
 
         // Store the S3 key (presigned URL generated on read)
         profile.setAvatarUrl(key);
@@ -374,13 +370,4 @@ public class UserProfileService {
         return value == null || value.isBlank();
     }
 
-    private String resolveExtension(String contentType) {
-        return switch (contentType) {
-            case "image/jpeg" -> ".jpg";
-            case "image/png"  -> ".png";
-            case "image/webp" -> ".webp";
-            case "image/gif"  -> ".gif";
-            default           -> ".jpg";
-        };
-    }
 }

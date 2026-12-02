@@ -52,6 +52,13 @@ public class AuthCredentials {
     @Column(name = "is_active", nullable = false)
     private Boolean isActive;
 
+    /**
+     * Carried in every access token and bumped when the password is reset, which ends the tokens
+     * issued before it. Null, like a token with no version, reads as 0. See V78.
+     */
+    @Column(name = "token_version")
+    private Integer tokenVersion;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -99,6 +106,9 @@ public class AuthCredentials {
 
     public Boolean getIsActive() { return isActive; }
     public void setIsActive(Boolean active) { isActive = active; }
+
+    public int getTokenVersion() { return tokenVersion == null ? 0 : tokenVersion; }
+    public void setTokenVersion(int tokenVersion) { this.tokenVersion = tokenVersion; }
 
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }

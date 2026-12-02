@@ -39,6 +39,7 @@ public class PaymentWebhookController {
             @RequestParam(value = "hmac", required = false) String hmacParam,
             HttpServletRequest request) throws IOException {
 
+        // Already bounded: WebhookBodyLimitFilter runs before this and hands on at most its cap.
         String rawPayload = new String(request.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
 
         // Paymob Intention API sends HMAC inside the JSON body under "hmac" key,
@@ -58,10 +59,13 @@ public class PaymentWebhookController {
             }
         }
 
-        paymentService.handleWebhook(rawPayload, hmac);
+        boolean finished = paymentService.handleWebhook(rawPayload, hmac,
+                com.buyology.ecommerce.common.utils.SecurityUtils.clientIp(request));
 
-        // Always return 200 so Paymob does not retry — we handle idempotency internally
-        return ResponseEntity.ok().build();
+        // 200 so Paymob does not retry — we handle idempotency internally. The exception is a success
+        // we could not confirm with Paymob: its event is still unclaimed and a retry can settle it,
+        // which is the only way back for a charge the settlement sweep does not cover.
+        return finished ? ResponseEntity.ok().build() : ResponseEntity.status(503).build();
     }
 
     /**

@@ -1,4 +1,4 @@
-# Buyology — company knowledge base for the storefront AI assistant
+# Dithari — company knowledge base for the storefront AI assistant
 
 This file is the assistant's ONLY source of company policy. Everything else it says about products,
 prices, stock, branches, opening hours and the return window is read live from the database.
@@ -12,9 +12,9 @@ To change this without rebuilding the jar, put an edited copy on the server and 
 
 ---
 
-## What Buyology is
+## What Dithari is
 
-Buyology is a consumer-electronics retailer selling online and through physical branches. The
+Dithari is a consumer-electronics retailer selling online and through physical branches. The
 catalog covers new and refurbished devices — laptops, phones, tablets, accessories and related
 electronics. Refurbished units are graded A, B or C, with A being closest to new.
 

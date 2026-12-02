@@ -15,6 +15,7 @@ import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClients;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -44,6 +45,23 @@ public class EmailService {
     private final TwilioSendGridProperties sendGridProps;
     private final OtpProperties otpProps;
 
+    private static final String DEFAULT_WEB_BASE_URL = "https://buyology.online";
+
+    /**
+     * The storefront the emails link to (app.web-base-url). Set WEB_BASE_URL to https://dithari.com
+     * once the Dithari store is public; until then links keep the current store.
+     */
+    @Value("${app.web-base-url:" + DEFAULT_WEB_BASE_URL + "}")
+    private String webBaseUrl = DEFAULT_WEB_BASE_URL;
+
+    /** The company every email footer names (app.legal-name, LEGAL_NAME). See {@link LegalFooter}. */
+    @Value("${app.legal-name:" + LegalFooter.DEFAULT_NAME + "}")
+    private String legalName = LegalFooter.DEFAULT_NAME;
+
+    /** Its registered address after the name (app.legal-address, LEGAL_ADDRESS); blank shows the country. */
+    @Value("${app.legal-address:}")
+    private String legalAddress = "";
+
     // Created once and reused for every send (the SendGrid client is thread-safe)
     private final SendGrid sendGrid;
 
@@ -71,7 +89,7 @@ public class EmailService {
     public void sendOtpEmail(String toEmail, String otpCode) {
         try {
             String htmlBody = buildOtpEmailHtml(otpCode);
-            send(toEmail, "Verify your Buyology account", htmlBody);
+            send(toEmail, "Verify your Dithari account", htmlBody);
             log.info("OTP email sent to {}", toEmail);
         } catch (IOException e) {
             log.error("Failed to send OTP email to {}: {}", toEmail, e.getMessage());
@@ -82,7 +100,7 @@ public class EmailService {
     public void sendPasswordResetOtpEmail(String toEmail, String otpCode) {
         try {
             String htmlBody = buildOtpEmailHtml(otpCode);
-            send(toEmail, "Reset your Buyology password", htmlBody);
+            send(toEmail, "Reset your Dithari password", htmlBody);
             log.info("Password reset OTP email sent to {}", toEmail);
         } catch (IOException e) {
             log.error("Failed to send password reset OTP email to {}: {}", toEmail, e.getMessage());
@@ -94,8 +112,8 @@ public class EmailService {
     public void sendPromoCodeEmail(String toEmail, String promoCode, String offerText) {
         try {
             String html = loadTemplate("static/promo-code.html")
-                    .replace("{{OFFER_TEXT}}", nullToEmpty(offerText))
-                    .replace("{{PROMO_CODE}}", nullToEmpty(promoCode));
+                    .replace("{{OFFER_TEXT}}", escapeHtml(offerText))
+                    .replace("{{PROMO_CODE}}", escapeHtml(promoCode));
             send(toEmail, "Your exclusive promo code: " + promoCode, html);
         } catch (Exception e) {
             log.warn("Could not send promo email to {}: {}", toEmail, e.getMessage());
@@ -168,11 +186,11 @@ public class EmailService {
         for (CartLine line : lines) {
             sb.append("""
                     <tr>
-                      <td style="border-top:1px solid #ececf5;padding:14px 12px 14px 0;color:#1f1b3a;font-size:15px;line-height:1.5;font-family:Arial,sans-serif;">
+                      <td style="border-top:1px solid #f1e4c4;padding:14px 12px 14px 0;color:#052e22;font-size:15px;line-height:1.5;font-family:Arial,sans-serif;">
                         %s
-                        <span style="display:block;margin-top:4px;color:#8a85a6;font-size:13px;">Qty %d</span>
+                        <span style="display:block;margin-top:4px;color:#66746c;font-size:13px;">Qty %d</span>
                       </td>
-                      <td align="right" valign="top" style="border-top:1px solid #ececf5;padding:14px 0;color:#1f1b3a;font-size:15px;font-weight:bold;white-space:nowrap;font-family:Arial,sans-serif;" dir="ltr">%s</td>
+                      <td align="right" valign="top" style="border-top:1px solid #f1e4c4;padding:14px 0;color:#052e22;font-size:15px;font-weight:bold;white-space:nowrap;font-family:Arial,sans-serif;" dir="ltr">%s</td>
                     </tr>
                     """.formatted(noTokens(escapeHtml(line.title())), line.quantity(),
                             noTokens(escapeHtml(line.price()))));
@@ -228,8 +246,8 @@ public class EmailService {
     public void sendNewsletterSubscriptionEmail(String toEmail, String unsubscribeUrl) {
         try {
             String template = loadTemplate("static/newsletter-subscription-confirmation.html");
-            String html = template.replace("{{UNSUBSCRIBE_URL}}", unsubscribeUrl);
-            send(toEmail, "Welcome to the Buyology Newsletter!", html);
+            String html = template.replace("{{UNSUBSCRIBE_URL}}", escapeHtml(unsubscribeUrl));
+            send(toEmail, "Welcome to the Dithari Newsletter!", html);
         } catch (Exception e) {
             log.warn("Could not send newsletter subscription email to {}: {}", toEmail, e.getMessage());
         }
@@ -240,12 +258,12 @@ public class EmailService {
                                             String email, String phone, int quantity, String message) {
         try {
             String html = loadTemplate("static/b2b-inquiry-notification.html")
-                    .replace("{{COMPANY}}", nullToEmpty(company))
-                    .replace("{{CONTACT}}", nullToEmpty(contact))
-                    .replace("{{EMAIL}}", nullToEmpty(email))
-                    .replace("{{PHONE}}", phone != null ? phone : "—")
+                    .replace("{{COMPANY}}", escapeHtml(company))
+                    .replace("{{CONTACT}}", escapeHtml(contact))
+                    .replace("{{EMAIL}}", escapeHtml(email))
+                    .replace("{{PHONE}}", phone != null ? escapeHtml(phone) : "—")
                     .replace("{{QUANTITY}}", String.valueOf(quantity))
-                    .replace("{{MESSAGE}}", message != null ? message : "—");
+                    .replace("{{MESSAGE}}", message != null ? escapeHtml(message) : "—");
             send(adminEmail, "New B2B Inquiry from " + company, html);
         } catch (Exception e) {
             log.warn("Could not send B2B inquiry notification: {}", e.getMessage());
@@ -256,7 +274,7 @@ public class EmailService {
     public void sendRegistrationSuccessEmail(String toEmail) {
         try {
             String htmlBody = loadTemplate("static/email.html");
-            send(toEmail, "Welcome to Buyology!", htmlBody);
+            send(toEmail, "Welcome to Dithari!", htmlBody);
             log.info("Registration success email sent to {}", toEmail);
         } catch (IOException e) {
             log.warn("Could not send registration success email to {}: {}", toEmail, e.getMessage());
@@ -268,7 +286,7 @@ public class EmailService {
     public void sendSupplierOtpEmail(String toEmail, String otpCode) {
         try {
             String htmlBody = buildOtpEmailHtml(otpCode);
-            send(toEmail, "Verify your Buyology supplier application", htmlBody);
+            send(toEmail, "Verify your Dithari supplier application", htmlBody);
         } catch (IOException e) {
             log.error("Failed to send supplier OTP email to {}: {}", toEmail, e.getMessage());
             throw new RuntimeException(e.getMessage(), e);
@@ -280,10 +298,10 @@ public class EmailService {
         try {
             String template = loadTemplate("static/b2b-application-received.html");
             String html = template
-                    .replace("{{MEMBER_NAME}}", memberName == null ? "" : memberName)
-                    .replace("{{COMPANY_NAME}}", companyName == null ? "" : companyName)
+                    .replace("{{MEMBER_NAME}}", escapeHtml(memberName))
+                    .replace("{{COMPANY_NAME}}", escapeHtml(companyName))
                     .replace("{{APPLICATION_DATE}}", java.time.LocalDate.now().toString());
-            send(toEmail, "Your B2B membership request is under review — Buyology", html);
+            send(toEmail, "Your B2B membership request is under review — Dithari", html);
         } catch (Exception e) {
             log.warn("Could not send B2B application received email to {}: {}", toEmail, e.getMessage());
         }
@@ -296,13 +314,13 @@ public class EmailService {
         try {
             String template = loadTemplate("static/b2b-membership-approved.html");
             String html = template
-                    .replace("{{MEMBER_NAME}}", memberName == null ? "" : memberName)
-                    .replace("{{COMPANY_NAME}}", companyName == null ? "" : companyName)
-                    .replace("{{MEMBERSHIP_ID}}", membershipId == null ? "" : membershipId)
-                    .replace("{{CREDIT_AMOUNT}}", creditAmount == null ? "" : creditAmount)
-                    .replace("{{CURRENCY}}", currency == null ? "" : currency)
-                    .replace("{{SETUP_LINK}}", setupLink == null ? "" : setupLink);
-            send(toEmail, "Your Buyology B2B Premium membership is approved!", html);
+                    .replace("{{MEMBER_NAME}}", escapeHtml(memberName))
+                    .replace("{{COMPANY_NAME}}", escapeHtml(companyName))
+                    .replace("{{MEMBERSHIP_ID}}", escapeHtml(membershipId))
+                    .replace("{{CREDIT_AMOUNT}}", escapeHtml(creditAmount))
+                    .replace("{{CURRENCY}}", escapeHtml(currency))
+                    .replace("{{SETUP_LINK}}", escapeHtml(setupLink));
+            send(toEmail, "Your Dithari B2B Premium membership is approved!", html);
         } catch (Exception e) {
             log.warn("Could not send B2B approved email to {}: {}", toEmail, e.getMessage());
         }
@@ -320,13 +338,13 @@ public class EmailService {
         try {
             String template = loadTemplate("static/b2b-membership-activated.html");
             String html = template
-                    .replace("{{MEMBER_NAME}}", memberName == null ? "" : memberName)
-                    .replace("{{COMPANY_NAME}}", companyName == null ? "" : companyName)
-                    .replace("{{MEMBERSHIP_ID}}", membershipId == null ? "" : membershipId)
-                    .replace("{{CREDIT_AMOUNT}}", creditAmount == null ? "" : creditAmount)
-                    .replace("{{CURRENCY}}", currency == null ? "" : currency)
-                    .replace("{{LOGIN_LINK}}", loginLink == null ? "" : loginLink);
-            send(toEmail, "Your Buyology B2B Premium membership is approved!", html);
+                    .replace("{{MEMBER_NAME}}", escapeHtml(memberName))
+                    .replace("{{COMPANY_NAME}}", escapeHtml(companyName))
+                    .replace("{{MEMBERSHIP_ID}}", escapeHtml(membershipId))
+                    .replace("{{CREDIT_AMOUNT}}", escapeHtml(creditAmount))
+                    .replace("{{CURRENCY}}", escapeHtml(currency))
+                    .replace("{{LOGIN_LINK}}", escapeHtml(loginLink));
+            send(toEmail, "Your Dithari B2B Premium membership is approved!", html);
         } catch (Exception e) {
             log.warn("Could not send B2B activated email to {}: {}", toEmail, e.getMessage());
         }
@@ -338,11 +356,11 @@ public class EmailService {
         try {
             String template = loadTemplate("static/b2b-membership-rejected.html");
             String html = template
-                    .replace("{{MEMBER_NAME}}", memberName == null ? "" : memberName)
-                    .replace("{{COMPANY_NAME}}", companyName == null ? "" : companyName)
-                    .replace("{{REASON}}", reason == null ? "" : reason)
-                    .replace("{{RESUBMIT_URL}}", resubmitUrl == null ? "" : resubmitUrl);
-            send(toEmail, "Update on your Buyology B2B membership application", html);
+                    .replace("{{MEMBER_NAME}}", escapeHtml(memberName))
+                    .replace("{{COMPANY_NAME}}", escapeHtml(companyName))
+                    .replace("{{REASON}}", escapeHtml(reason))
+                    .replace("{{RESUBMIT_URL}}", escapeHtml(resubmitUrl));
+            send(toEmail, "Update on your Dithari B2B membership application", html);
         } catch (Exception e) {
             log.warn("Could not send B2B rejected email to {}: {}", toEmail, e.getMessage());
         }
@@ -353,10 +371,10 @@ public class EmailService {
         try {
             String template = loadTemplate("static/supplier-application-received.html");
             String html = template
-                    .replace("{{SUPPLIER_NAME}}", supplierName)
-                    .replace("{{BUSINESS_NAME}}", businessName)
+                    .replace("{{SUPPLIER_NAME}}", escapeHtml(supplierName))
+                    .replace("{{BUSINESS_NAME}}", escapeHtml(businessName))
                     .replace("{{APPLICATION_DATE}}", java.time.LocalDate.now().toString());
-            send(toEmail, "Your supplier application is under review — Buyology", html);
+            send(toEmail, "Your supplier application is under review — Dithari", html);
         } catch (Exception e) {
             log.warn("Could not send supplier application received email to {}: {}", toEmail, e.getMessage());
         }
@@ -367,10 +385,10 @@ public class EmailService {
         try {
             String template = loadTemplate("static/supplier-approved.html");
             String html = template
-                    .replace("{{SUPPLIER_NAME}}", supplierName)
-                    .replace("{{BUSINESS_NAME}}", businessName)
-                    .replace("{{SETUP_LINK}}", setupLink);
-            send(toEmail, "Your Buyology supplier account is approved!", html);
+                    .replace("{{SUPPLIER_NAME}}", escapeHtml(supplierName))
+                    .replace("{{BUSINESS_NAME}}", escapeHtml(businessName))
+                    .replace("{{SETUP_LINK}}", escapeHtml(setupLink));
+            send(toEmail, "Your Dithari supplier account is approved!", html);
         } catch (Exception e) {
             log.warn("Could not send supplier approved email to {}: {}", toEmail, e.getMessage());
         }
@@ -381,10 +399,10 @@ public class EmailService {
         try {
             String template = loadTemplate("static/supplier-rejected.html");
             String html = template
-                    .replace("{{SUPPLIER_NAME}}", supplierName)
-                    .replace("{{BUSINESS_NAME}}", businessName)
-                    .replace("{{REJECTION_REASON}}", reason);
-            send(toEmail, "Update on your Buyology supplier application", html);
+                    .replace("{{SUPPLIER_NAME}}", escapeHtml(supplierName))
+                    .replace("{{BUSINESS_NAME}}", escapeHtml(businessName))
+                    .replace("{{REJECTION_REASON}}", escapeHtml(reason));
+            send(toEmail, "Update on your Dithari supplier application", html);
         } catch (Exception e) {
             log.warn("Could not send supplier rejected email to {}: {}", toEmail, e.getMessage());
         }
@@ -395,10 +413,10 @@ public class EmailService {
         try {
             String template = loadTemplate("static/supplier-product-under-review.html");
             String html = template
-                    .replace("{{SUPPLIER_NAME}}", supplierName)
-                    .replace("{{PRODUCT_NAME}}", productName)
-                    .replace("{{PRODUCT_SKU}}", sku);
-            send(toEmail, "Your product is under review — Buyology", html);
+                    .replace("{{SUPPLIER_NAME}}", escapeHtml(supplierName))
+                    .replace("{{PRODUCT_NAME}}", escapeHtml(productName))
+                    .replace("{{PRODUCT_SKU}}", escapeHtml(sku));
+            send(toEmail, "Your product is under review — Dithari", html);
         } catch (Exception e) {
             log.warn("Could not send supplier product under review email to {}: {}", toEmail, e.getMessage());
         }
@@ -409,10 +427,10 @@ public class EmailService {
         try {
             String template = loadTemplate("static/supplier-product-approved.html");
             String html = template
-                    .replace("{{SUPPLIER_NAME}}", supplierName)
-                    .replace("{{PRODUCT_NAME}}", productName)
-                    .replace("{{PRODUCT_SKU}}", sku);
-            send(toEmail, "Your product is now live on Buyology!", html);
+                    .replace("{{SUPPLIER_NAME}}", escapeHtml(supplierName))
+                    .replace("{{PRODUCT_NAME}}", escapeHtml(productName))
+                    .replace("{{PRODUCT_SKU}}", escapeHtml(sku));
+            send(toEmail, "Your product is now live on Dithari!", html);
         } catch (Exception e) {
             log.warn("Could not send supplier product approved email to {}: {}", toEmail, e.getMessage());
         }
@@ -423,10 +441,10 @@ public class EmailService {
         try {
             String template = loadTemplate("static/supplier-product-rejected.html");
             String html = template
-                    .replace("{{SUPPLIER_NAME}}", supplierName)
-                    .replace("{{PRODUCT_NAME}}", productName)
-                    .replace("{{REJECTION_REASON}}", reason);
-            send(toEmail, "Action required: product review update — Buyology", html);
+                    .replace("{{SUPPLIER_NAME}}", escapeHtml(supplierName))
+                    .replace("{{PRODUCT_NAME}}", escapeHtml(productName))
+                    .replace("{{REJECTION_REASON}}", escapeHtml(reason));
+            send(toEmail, "Action required: product review update — Dithari", html);
         } catch (Exception e) {
             log.warn("Could not send supplier product rejected email to {}: {}", toEmail, e.getMessage());
         }
@@ -439,10 +457,10 @@ public class EmailService {
                                                String orderNumber, String requestId) {
         try {
             String html = loadTemplate("static/refund-request-received.html")
-                    .replace("{{CUSTOMER_NAME}}", nullToEmpty(customerName))
-                    .replace("{{ORDER_NUMBER}}", nullToEmpty(orderNumber))
-                    .replace("{{REQUEST_ID}}", nullToEmpty(requestId));
-            send(toEmail, "We've received your refund request — Buyology", html);
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(customerName))
+                    .replace("{{ORDER_NUMBER}}", escapeHtml(orderNumber))
+                    .replace("{{REQUEST_ID}}", escapeHtml(requestId));
+            send(toEmail, "We've received your refund request — Dithari", html);
         } catch (Exception e) {
             log.warn("Could not send refund request received email to {}: {}", toEmail, e.getMessage());
         }
@@ -453,11 +471,11 @@ public class EmailService {
                                         String requestId, String courierFeeLocal) {
         try {
             String html = loadTemplate("static/refund-approved.html")
-                    .replace("{{CUSTOMER_NAME}}", nullToEmpty(customerName))
-                    .replace("{{ORDER_NUMBER}}", nullToEmpty(orderNumber))
-                    .replace("{{REQUEST_ID}}", nullToEmpty(requestId))
-                    .replace("{{COURIER_FEE_LOCAL}}", nullToEmpty(courierFeeLocal));
-            send(toEmail, "Your refund request has been approved — Buyology", html);
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(customerName))
+                    .replace("{{ORDER_NUMBER}}", escapeHtml(orderNumber))
+                    .replace("{{REQUEST_ID}}", escapeHtml(requestId))
+                    .replace("{{COURIER_FEE_LOCAL}}", escapeHtml(courierFeeLocal));
+            send(toEmail, "Your refund request has been approved — Dithari", html);
         } catch (Exception e) {
             log.warn("Could not send refund approved email to {}: {}", toEmail, e.getMessage());
         }
@@ -468,11 +486,11 @@ public class EmailService {
                                         String requestId, String reason) {
         try {
             String html = loadTemplate("static/refund-rejected.html")
-                    .replace("{{CUSTOMER_NAME}}", nullToEmpty(customerName))
-                    .replace("{{ORDER_NUMBER}}", nullToEmpty(orderNumber))
-                    .replace("{{REQUEST_ID}}", nullToEmpty(requestId))
-                    .replace("{{REASON}}", nullToEmpty(reason));
-            send(toEmail, "Update on your refund request — Buyology", html);
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(customerName))
+                    .replace("{{ORDER_NUMBER}}", escapeHtml(orderNumber))
+                    .replace("{{REQUEST_ID}}", escapeHtml(requestId))
+                    .replace("{{REASON}}", escapeHtml(reason));
+            send(toEmail, "Update on your refund request — Dithari", html);
         } catch (Exception e) {
             log.warn("Could not send refund rejected email to {}: {}", toEmail, e.getMessage());
         }
@@ -483,12 +501,12 @@ public class EmailService {
                                                String requestId, String method, String instructions) {
         try {
             String html = loadTemplate("static/refund-method-confirmed.html")
-                    .replace("{{CUSTOMER_NAME}}", nullToEmpty(customerName))
-                    .replace("{{ORDER_NUMBER}}", nullToEmpty(orderNumber))
-                    .replace("{{REQUEST_ID}}", nullToEmpty(requestId))
-                    .replace("{{METHOD}}", nullToEmpty(method))
-                    .replace("{{INSTRUCTIONS}}", nullToEmpty(instructions));
-            send(toEmail, "Return method confirmed — Buyology", html);
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(customerName))
+                    .replace("{{ORDER_NUMBER}}", escapeHtml(orderNumber))
+                    .replace("{{REQUEST_ID}}", escapeHtml(requestId))
+                    .replace("{{METHOD}}", escapeHtml(method))
+                    .replace("{{INSTRUCTIONS}}", escapeHtml(instructions));
+            send(toEmail, "Return method confirmed — Dithari", html);
         } catch (Exception e) {
             log.warn("Could not send refund method confirmed email to {}: {}", toEmail, e.getMessage());
         }
@@ -499,10 +517,10 @@ public class EmailService {
                                                String orderNumber, String requestId) {
         try {
             String html = loadTemplate("static/refund-received.html")
-                    .replace("{{CUSTOMER_NAME}}", nullToEmpty(customerName))
-                    .replace("{{ORDER_NUMBER}}", nullToEmpty(orderNumber))
-                    .replace("{{REQUEST_ID}}", nullToEmpty(requestId));
-            send(toEmail, "We've received your product — Buyology", html);
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(customerName))
+                    .replace("{{ORDER_NUMBER}}", escapeHtml(orderNumber))
+                    .replace("{{REQUEST_ID}}", escapeHtml(requestId));
+            send(toEmail, "We've received your product — Dithari", html);
         } catch (Exception e) {
             log.warn("Could not send refund product received email to {}: {}", toEmail, e.getMessage());
         }
@@ -513,12 +531,12 @@ public class EmailService {
                                          String requestId, String amount, String currency) {
         try {
             String html = loadTemplate("static/refund-completed.html")
-                    .replace("{{CUSTOMER_NAME}}", nullToEmpty(customerName))
-                    .replace("{{ORDER_NUMBER}}", nullToEmpty(orderNumber))
-                    .replace("{{REQUEST_ID}}", nullToEmpty(requestId))
-                    .replace("{{AMOUNT}}", nullToEmpty(amount))
-                    .replace("{{CURRENCY}}", nullToEmpty(currency));
-            send(toEmail, "Your refund has been processed — Buyology", html);
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(customerName))
+                    .replace("{{ORDER_NUMBER}}", escapeHtml(orderNumber))
+                    .replace("{{REQUEST_ID}}", escapeHtml(requestId))
+                    .replace("{{AMOUNT}}", escapeHtml(amount))
+                    .replace("{{CURRENCY}}", escapeHtml(currency));
+            send(toEmail, "Your refund has been processed — Dithari", html);
         } catch (Exception e) {
             log.warn("Could not send refund completed email to {}: {}", toEmail, e.getMessage());
         }
@@ -529,10 +547,10 @@ public class EmailService {
                                       String orderNumber, String requestId) {
         try {
             String html = loadTemplate("static/refund-failed.html")
-                    .replace("{{CUSTOMER_NAME}}", nullToEmpty(customerName))
-                    .replace("{{ORDER_NUMBER}}", nullToEmpty(orderNumber))
-                    .replace("{{REQUEST_ID}}", nullToEmpty(requestId));
-            send(toEmail, "Issue processing your refund — Buyology", html);
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(customerName))
+                    .replace("{{ORDER_NUMBER}}", escapeHtml(orderNumber))
+                    .replace("{{REQUEST_ID}}", escapeHtml(requestId));
+            send(toEmail, "Issue processing your refund — Dithari", html);
         } catch (Exception e) {
             log.warn("Could not send refund failed email to {}: {}", toEmail, e.getMessage());
         }
@@ -577,8 +595,38 @@ public class EmailService {
     private String buildOtpEmailHtml(String otpCode) throws IOException {
         String template = loadTemplate("static/otp-email.html");
         return template
-                .replace("{{OTP_CODE}}", otpCode)
+                .replace("{{OTP_CODE}}", escapeHtml(otpCode))
                 .replace("{{EXPIRY_MINUTES}}", String.valueOf(otpProps.getExpiryMinutes()));
+    }
+
+    // ── Distributor programme ───────────────────────────────────────────────────
+
+    /**
+     * A Dithari-branded email for the distributor programme (invites, orders, approvals, bank transfers,
+     * shipping). Everything but the subject is plain text, escaped here: the text carries names, notes and
+     * rejection reasons that people typed. A blank line starts a new paragraph, and the button is shown
+     * only for an http(s) address.
+     */
+    @Async
+    public void sendDistributorEmail(String toEmail, String subject, String heading, String text,
+                                     String actionLabel, String actionUrl) {
+        try {
+            StringBuilder body = new StringBuilder();
+            for (String paragraph : (text == null ? "" : text).split("\\n\\s*\\n")) {
+                if (paragraph.isBlank()) continue;
+                body.append("<p>").append(escapeHtml(paragraph.strip()).replace("\n", "<br/>")).append("</p>");
+            }
+            if (actionUrl != null && actionUrl.matches("https?://\\S+") && actionLabel != null && !actionLabel.isBlank()) {
+                body.append("<p style=\"margin:20px 0;\"><a href=\"").append(escapeHtml(actionUrl))
+                        .append("\" style=\"background:#084734;color:#ffffff;padding:12px 22px;border-radius:999px;"
+                                + "text-decoration:none;font-weight:bold;display:inline-block;\">")
+                        .append(escapeHtml(actionLabel)).append("</a></p>");
+            }
+            send(toEmail, subject, accountEmailHtml(escapeHtml(heading), body.toString()));
+            log.info("Distributor email \"{}\" sent", subject);
+        } catch (IOException e) {
+            log.warn("Could not send distributor email \"{}\": {}", subject, e.getMessage());
+        }
     }
 
     // ── Account deletion lifecycle ─────────────────────────────────────────────
@@ -586,13 +634,13 @@ public class EmailService {
     @Async
     public void sendAccountDeletionRequestedEmail(String toEmail, String name) {
         try {
-            String body = "<p>Hi " + safeName(name) + ",</p>"
-                    + "<p>We've received your request to delete your Buyology account. Your account is now "
+            String body = "<p>Hi " + escapeHtml(safeName(name)) + ",</p>"
+                    + "<p>We've received your request to delete your Dithari account. Your account is now "
                     + "scheduled for permanent deletion in <strong>30 days</strong>.</p>"
                     + "<p>Changed your mind? You can recover your account any time before then by signing in "
                     + "and choosing <strong>Recover account</strong> from your profile.</p>"
                     + "<p>After 30 days your personal data will be permanently removed and this cannot be undone.</p>";
-            send(toEmail, "Your Buyology account deletion request", accountEmailHtml("Account deletion requested", body));
+            send(toEmail, "Your Dithari account deletion request", accountEmailHtml("Account deletion requested", body));
             log.info("Account deletion requested email sent to {}", toEmail);
         } catch (IOException e) {
             log.warn("Could not send account-deletion-requested email to {}: {}", toEmail, e.getMessage());
@@ -602,11 +650,11 @@ public class EmailService {
     @Async
     public void sendAccountRecoveryEmail(String toEmail, String name) {
         try {
-            String body = "<p>Hi " + safeName(name) + ",</p>"
-                    + "<p>Good news — your Buyology account has been <strong>recovered</strong> and the scheduled "
+            String body = "<p>Hi " + escapeHtml(safeName(name)) + ",</p>"
+                    + "<p>Good news — your Dithari account has been <strong>recovered</strong> and the scheduled "
                     + "deletion has been cancelled. Everything is back to normal.</p>"
-                    + "<p>If you didn't do this, please contact support@buyology.com immediately.</p>";
-            send(toEmail, "Your Buyology account has been recovered", accountEmailHtml("Account recovered", body));
+                    + "<p>If you didn't do this, please contact support@dithari.com immediately.</p>";
+            send(toEmail, "Your Dithari account has been recovered", accountEmailHtml("Account recovered", body));
             log.info("Account recovery email sent to {}", toEmail);
         } catch (IOException e) {
             log.warn("Could not send account-recovery email to {}: {}", toEmail, e.getMessage());
@@ -616,11 +664,11 @@ public class EmailService {
     @Async
     public void sendAccountDeletedEmail(String toEmail, String name) {
         try {
-            String body = "<p>Hi " + safeName(name) + ",</p>"
-                    + "<p>Your Buyology account has been <strong>permanently deleted</strong> and your personal "
+            String body = "<p>Hi " + escapeHtml(safeName(name)) + ",</p>"
+                    + "<p>Your Dithari account has been <strong>permanently deleted</strong> and your personal "
                     + "data removed, as requested. We're sorry to see you go.</p>"
                     + "<p>You're always welcome back — just create a new account any time.</p>";
-            send(toEmail, "Your Buyology account has been deleted", accountEmailHtml("Account deleted", body));
+            send(toEmail, "Your Dithari account has been deleted", accountEmailHtml("Account deleted", body));
             log.info("Account deleted email sent to {}", toEmail);
         } catch (IOException e) {
             log.warn("Could not send account-deleted email to {}: {}", toEmail, e.getMessage());
@@ -632,12 +680,12 @@ public class EmailService {
     @Async
     public void sendOrderCancelledEmail(String toEmail, String name, String orderNumber, String reason) {
         try {
-            String body = "<p>Hi " + safeName(name) + ",</p>"
-                    + "<p>Your order <strong>" + nullToEmpty(orderNumber) + "</strong> has been <strong>cancelled</strong>"
-                    + (reason != null && !reason.isBlank() ? " — " + reason : "") + ".</p>"
+            String body = "<p>Hi " + escapeHtml(safeName(name)) + ",</p>"
+                    + "<p>Your order <strong>" + escapeHtml(orderNumber) + "</strong> has been <strong>cancelled</strong>"
+                    + (reason != null && !reason.isBlank() ? " — " + escapeHtml(reason) : "") + ".</p>"
                     + "<p>If this order was already paid, a refund has been initiated automatically — you'll receive a "
-                    + "separate email with the details. If you didn't request this, please contact support@buyology.com.</p>";
-            send(toEmail, "Your Buyology order has been cancelled", accountEmailHtml("Order cancelled", body));
+                    + "separate email with the details. If you didn't request this, please contact support@dithari.com.</p>";
+            send(toEmail, "Your Dithari order has been cancelled", accountEmailHtml("Order cancelled", body));
             log.info("Order-cancelled email sent to {}", toEmail);
         } catch (IOException e) {
             log.warn("Could not send order-cancelled email to {}: {}", toEmail, e.getMessage());
@@ -647,9 +695,9 @@ public class EmailService {
     @Async
     public void sendRefundInitiatedOnCancelEmail(String toEmail, String name, String orderNumber, String amount, String currency) {
         try {
-            String body = "<p>Hi " + safeName(name) + ",</p>"
-                    + "<p>We've initiated a refund of <strong>" + nullToEmpty(currency) + " " + nullToEmpty(amount) + "</strong> "
-                    + "for your cancelled order <strong>" + nullToEmpty(orderNumber) + "</strong>.</p>"
+            String body = "<p>Hi " + escapeHtml(safeName(name)) + ",</p>"
+                    + "<p>We've initiated a refund of <strong>" + escapeHtml(currency) + " " + escapeHtml(amount) + "</strong> "
+                    + "for your cancelled order <strong>" + escapeHtml(orderNumber) + "</strong>.</p>"
                     + "<p>The amount goes back to your original payment method. Depending on your bank or provider this "
                     + "can take a few business days to appear.</p>";
             send(toEmail, "Your refund has been initiated", accountEmailHtml("Refund initiated", body));
@@ -667,12 +715,12 @@ public class EmailService {
                                                   String quoteRef, int lineCount, String reviewUrl) {
         try {
             String body = "<p>A B2B member has submitted a new quote request.</p>"
-                    + "<p><strong>Company:</strong> " + nullToEmpty(companyName) + "<br/>"
-                    + "<strong>Quote:</strong> " + nullToEmpty(quoteRef) + "<br/>"
+                    + "<p><strong>Company:</strong> " + escapeHtml(companyName) + "<br/>"
+                    + "<strong>Quote:</strong> " + escapeHtml(quoteRef) + "<br/>"
                     + "<strong>Lines:</strong> " + lineCount + "</p>"
                     + "<p>Please price it in the Procurement → Quotes section"
                     + (reviewUrl != null && !reviewUrl.isBlank()
-                        ? ": <a href=\"" + reviewUrl + "\">" + reviewUrl + "</a>" : ".") + "</p>";
+                        ? ": <a href=\"" + escapeHtml(reviewUrl) + "\">" + escapeHtml(reviewUrl) + "</a>" : ".") + "</p>";
             send(procurementEmail, "New B2B quote request from " + nullToEmpty(companyName),
                     accountEmailHtml("New quote request", body));
             log.info("B2B quote-submitted notification sent to {}", procurementEmail);
@@ -693,19 +741,19 @@ public class EmailService {
                                        String buyerCompany, String buyerWebsite, String buyerEmail,
                                        String validUntil, String quoteUrl) {
         try {
-            String body = "<p>Hi " + safeName(memberName) + ",</p>"
+            String body = "<p>Hi " + escapeHtml(safeName(memberName)) + ",</p>"
                     + "<p>Your quote request <strong>" + escapeHtml(nullToEmpty(quoteRef)) + "</strong> has been "
                     + "priced by our procurement team. The details are below.</p>"
                     + (validUntil != null && !validUntil.isBlank()
                         ? "<p style=\"font-size:13px;color:#6b6b6b;\"><strong>Valid until:</strong> " + escapeHtml(validUntil) + "</p>" : "")
-                    + "<p style=\"margin:16px 0 4px;font-weight:bold;color:#1f1b3a;\">Quote summary</p>"
+                    + "<p style=\"margin:16px 0 4px;font-weight:bold;color:#052e22;\">Quote summary</p>"
                     + b2bItemsTableHtml(currency, total, lines)
                     + b2bTermsHtml(paymentTerms, termsAndConditions)
                     + b2bPartiesHtml(buyerCompany, buyerWebsite, buyerEmail)
                     + "<p style=\"margin-top:20px;\">Review the quoted prices and accept to proceed to checkout"
                     + (quoteUrl != null && !quoteUrl.isBlank()
-                        ? ": <a href=\"" + quoteUrl + "\">" + quoteUrl + "</a>" : ".") + "</p>";
-            send(toEmail, "Your Buyology B2B quote is ready", accountEmailHtml("Your quote is ready", body));
+                        ? ": <a href=\"" + escapeHtml(quoteUrl) + "\">" + escapeHtml(quoteUrl) + "</a>" : ".") + "</p>";
+            send(toEmail, "Your Dithari B2B quote is ready", accountEmailHtml("Your quote is ready", body));
             log.info("B2B quote-ready email sent to {}", toEmail);
         } catch (IOException e) {
             log.warn("Could not send B2B quote-ready email to {}: {}", toEmail, e.getMessage());
@@ -716,12 +764,12 @@ public class EmailService {
     @Async
     public void sendB2bQuoteRejectedEmail(String toEmail, String memberName, String quoteRef, String reason) {
         try {
-            String body = "<p>Hi " + safeName(memberName) + ",</p>"
-                    + "<p>Unfortunately we're unable to quote your request <strong>" + nullToEmpty(quoteRef)
+            String body = "<p>Hi " + escapeHtml(safeName(memberName)) + ",</p>"
+                    + "<p>Unfortunately we're unable to quote your request <strong>" + escapeHtml(quoteRef)
                     + "</strong> at this time"
-                    + (reason != null && !reason.isBlank() ? " — " + reason : "") + ".</p>"
-                    + "<p>You're welcome to start a new request or contact support@buyology.com for assistance.</p>";
-            send(toEmail, "Update on your Buyology B2B quote request",
+                    + (reason != null && !reason.isBlank() ? " — " + escapeHtml(reason) : "") + ".</p>"
+                    + "<p>You're welcome to start a new request or contact support@dithari.com for assistance.</p>";
+            send(toEmail, "Update on your Dithari B2B quote request",
                     accountEmailHtml("Quote request update", body));
             log.info("B2B quote-rejected email sent to {}", toEmail);
         } catch (IOException e) {
@@ -734,14 +782,14 @@ public class EmailService {
     public void sendB2bQuoteReceivedEmail(String toEmail, String memberName, String quoteRef,
                                           int lineCount, String quoteUrl) {
         try {
-            String body = "<p>Hi " + safeName(memberName) + ",</p>"
-                    + "<p>Thanks — we've received your B2B quote request <strong>" + nullToEmpty(quoteRef)
+            String body = "<p>Hi " + escapeHtml(safeName(memberName)) + ",</p>"
+                    + "<p>Thanks — we've received your B2B quote request <strong>" + escapeHtml(quoteRef)
                     + "</strong>" + (lineCount > 0 ? " (" + lineCount + " line" + (lineCount == 1 ? "" : "s") + ")" : "")
                     + ".</p>"
                     + "<p>Our procurement team will price it shortly and email you as soon as your quote is ready to review"
                     + (quoteUrl != null && !quoteUrl.isBlank()
-                        ? ". You can track it here: <a href=\"" + quoteUrl + "\">" + quoteUrl + "</a>" : ".") + "</p>";
-            send(toEmail, "We received your Buyology B2B quote request",
+                        ? ". You can track it here: <a href=\"" + escapeHtml(quoteUrl) + "\">" + escapeHtml(quoteUrl) + "</a>" : ".") + "</p>";
+            send(toEmail, "We received your Dithari B2B quote request",
                     accountEmailHtml("Quote request received", body));
             log.info("B2B quote-received email sent to {}", toEmail);
         } catch (IOException e) {
@@ -754,15 +802,15 @@ public class EmailService {
     public void sendB2bQuoteAcceptedEmail(String toEmail, String memberName, String quoteRef,
                                           String total, String currency, String quoteUrl) {
         try {
-            String body = "<p>Hi " + safeName(memberName) + ",</p>"
-                    + "<p>You've accepted your quote <strong>" + nullToEmpty(quoteRef) + "</strong>"
+            String body = "<p>Hi " + escapeHtml(safeName(memberName)) + ",</p>"
+                    + "<p>You've accepted your quote <strong>" + escapeHtml(quoteRef) + "</strong>"
                     + (total != null && !total.isBlank()
-                        ? " for a total of <strong>" + nullToEmpty(currency) + " " + nullToEmpty(total) + "</strong>" : "")
+                        ? " for a total of <strong>" + escapeHtml(currency) + " " + escapeHtml(total) + "</strong>" : "")
                     + ".</p>"
                     + "<p>You can now proceed to checkout to place your order"
                     + (quoteUrl != null && !quoteUrl.isBlank()
-                        ? ": <a href=\"" + quoteUrl + "\">" + quoteUrl + "</a>" : ".") + "</p>";
-            send(toEmail, "Your Buyology B2B quote is accepted — ready to check out",
+                        ? ": <a href=\"" + escapeHtml(quoteUrl) + "\">" + escapeHtml(quoteUrl) + "</a>" : ".") + "</p>";
+            send(toEmail, "Your Dithari B2B quote is accepted — ready to check out",
                     accountEmailHtml("Quote accepted", body));
             log.info("B2B quote-accepted email sent to {}", toEmail);
         } catch (IOException e) {
@@ -779,14 +827,14 @@ public class EmailService {
 
     /** Item table: image, name + description + SKU, qty, lead time, unit price, line total. */
     private String b2bItemsTableHtml(String currency, String total, java.util.List<B2bOrderLine> lines) {
-        String ccy = nullToEmpty(currency);
+        String ccy = escapeHtml(currency);
         String cell = "padding:10px 8px;border-bottom:1px solid #eee;vertical-align:top;";
         StringBuilder rows = new StringBuilder();
         if (lines != null) {
             for (B2bOrderLine l : lines) {
                 String img = l.imageUrl() != null && !l.imageUrl().isBlank()
-                        ? "<img src=\"" + l.imageUrl() + "\" width=\"56\" height=\"56\" alt=\"\" style=\"width:56px;height:56px;object-fit:contain;border-radius:8px;background:#f4f2fb;border:1px solid #eee;\" />"
-                        : "<div style=\"width:56px;height:56px;border-radius:8px;background:#f4f2fb;border:1px solid #eee;\"></div>";
+                        ? "<img src=\"" + escapeHtml(l.imageUrl()) + "\" width=\"56\" height=\"56\" alt=\"\" style=\"width:56px;height:56px;object-fit:contain;border-radius:8px;background:#fdf8ee;border:1px solid #eee;\" />"
+                        : "<div style=\"width:56px;height:56px;border-radius:8px;background:#fdf8ee;border:1px solid #eee;\"></div>";
                 String desc = l.description() != null && !l.description().isBlank()
                         ? "<br/><span style=\"color:#8a8a8a;font-size:12px;\">" + escapeHtml(l.description()) + "</span>" : "";
                 String sku = l.sku() != null && !l.sku().isBlank()
@@ -797,12 +845,12 @@ public class EmailService {
                     .append("<td style=\"").append(cell).append("\"><strong>").append(escapeHtml(nullToEmpty(l.name()))).append("</strong>").append(desc).append(sku).append("</td>")
                     .append("<td style=\"").append(cell).append("text-align:center;\">").append(l.quantity()).append("</td>")
                     .append("<td style=\"").append(cell).append("\">").append(lead).append("</td>")
-                    .append("<td style=\"").append(cell).append("text-align:right;\">").append(ccy).append(" ").append(nullToEmpty(l.unitPrice())).append("</td>")
-                    .append("<td style=\"").append(cell).append("text-align:right;\">").append(ccy).append(" ").append(nullToEmpty(l.lineTotal())).append("</td>")
+                    .append("<td style=\"").append(cell).append("text-align:right;\">").append(ccy).append(" ").append(escapeHtml(l.unitPrice())).append("</td>")
+                    .append("<td style=\"").append(cell).append("text-align:right;\">").append(ccy).append(" ").append(escapeHtml(l.lineTotal())).append("</td>")
                     .append("</tr>");
             }
         }
-        String head = "padding:9px 8px;text-align:left;font-size:12px;text-transform:uppercase;color:#6b6b6b;border-bottom:2px solid #e5e1f2;";
+        String head = "padding:9px 8px;text-align:left;font-size:12px;text-transform:uppercase;color:#6b6b6b;border-bottom:2px solid #ebd5a8;";
         return "<table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"border-collapse:collapse;margin:8px 0 4px;font-family:Arial,sans-serif;font-size:13px;\">"
                 + "<thead><tr>"
                 + "<th style=\"" + head + "\">Image</th>"
@@ -814,36 +862,38 @@ public class EmailService {
                 + "</tr></thead><tbody>" + rows + "</tbody>"
                 + "<tfoot><tr>"
                 + "<td colspan=\"5\" style=\"padding:11px 8px;text-align:right;font-weight:bold;\">Total</td>"
-                + "<td style=\"padding:11px 8px;text-align:right;font-weight:bold;\">" + ccy + " " + nullToEmpty(total) + "</td>"
+                + "<td style=\"padding:11px 8px;text-align:right;font-weight:bold;\">" + ccy + " " + escapeHtml(total) + "</td>"
                 + "</tr></tfoot></table>";
     }
 
     /** Payment-terms + terms &amp; conditions blocks (each omitted when blank). */
     private String b2bTermsHtml(String paymentTerms, String termsAndConditions) {
-        String block = "background:#faf9fd;border:1px solid #efecf8;border-radius:8px;padding:14px 16px;font-size:13px;line-height:1.6;color:#4a4a4a;";
+        String block = "background:#fdf8ee;border:1px solid #f1e4c4;border-radius:8px;padding:14px 16px;font-size:13px;line-height:1.6;color:#4a4a4a;";
         String out = "";
         if (paymentTerms != null && !paymentTerms.isBlank()) {
-            out += "<p style=\"margin:16px 0 4px;font-weight:bold;color:#1f1b3a;\">Payment terms</p>"
+            out += "<p style=\"margin:16px 0 4px;font-weight:bold;color:#052e22;\">Payment terms</p>"
                     + "<div style=\"" + block + "\">" + escapeHtml(paymentTerms).replace("\n", "<br/>") + "</div>";
         }
         if (termsAndConditions != null && !termsAndConditions.isBlank()) {
-            out += "<p style=\"margin:16px 0 4px;font-weight:bold;color:#1f1b3a;\">Terms &amp; conditions</p>"
+            out += "<p style=\"margin:16px 0 4px;font-weight:bold;color:#052e22;\">Terms &amp; conditions</p>"
                     + "<div style=\"" + block + "\">" + escapeHtml(termsAndConditions).replace("\n", "<br/>") + "</div>";
         }
         return out;
     }
 
-    /** Buyer (B2B member company / website / email) + Seller (Buyology) blocks, side by side. */
+    /** Buyer (B2B member company / website / email) + Seller (Dithari) blocks, side by side. */
     private String b2bPartiesHtml(String buyerCompany, String buyerWebsite, String buyerEmail) {
-        String buyerBlock = "<p style=\"margin:0;font-weight:bold;color:#1f1b3a;\">Buyer</p>"
+        String buyerBlock = "<p style=\"margin:0;font-weight:bold;color:#052e22;\">Buyer</p>"
                 + "<p style=\"margin:2px 0 0;color:#4a4a4a;font-size:13px;line-height:1.6;\">"
                 + escapeHtml(nullToEmpty(buyerCompany))
                 + (buyerWebsite != null && !buyerWebsite.isBlank() ? "<br/>" + escapeHtml(buyerWebsite) : "")
                 + (buyerEmail != null && !buyerEmail.isBlank() ? "<br/>" + escapeHtml(buyerEmail) : "")
                 + "</p>";
-        String sellerBlock = "<p style=\"margin:0;font-weight:bold;color:#1f1b3a;\">Seller</p>"
+        String sellerBlock = "<p style=\"margin:0;font-weight:bold;color:#052e22;\">Seller</p>"
                 + "<p style=\"margin:2px 0 0;color:#4a4a4a;font-size:13px;line-height:1.6;\">"
-                + "Buyology<br/>https://buyology.online<br/>support@buyology.com</p>";
+                // The legal company, as in the footers (LEGAL_NAME, LEGAL_ADDRESS; unset: Dithari, the country).
+                + escapeHtml(LegalFooter.name(legalName)) + "<br/>" + escapeHtml(LegalFooter.address(legalAddress))
+                + "<br/>" + escapeHtml(webBase()) + "<br/>support@dithari.com</p>";
         return "<table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"margin-top:18px;\"><tr>"
                 + "<td width=\"50%\" style=\"vertical-align:top;padding-right:8px;\">" + buyerBlock + "</td>"
                 + "<td width=\"50%\" style=\"vertical-align:top;padding-left:8px;\">" + sellerBlock + "</td>"
@@ -860,7 +910,7 @@ public class EmailService {
                     + "<strong>Quote:</strong> " + escapeHtml(nullToEmpty(quoteRef)) + "</p>"
                     + "<p>Review the proof and validate the payment in Procurement → Quotes"
                     + (reviewUrl != null && !reviewUrl.isBlank()
-                        ? ": <a href=\"" + reviewUrl + "\">" + reviewUrl + "</a>" : ".") + "</p>";
+                        ? ": <a href=\"" + escapeHtml(reviewUrl) + "\">" + escapeHtml(reviewUrl) + "</a>" : ".") + "</p>";
             send(procurementEmail, "B2B bank-transfer proof to validate — " + nullToEmpty(companyName),
                     accountEmailHtml("Bank-transfer proof uploaded", body));
             log.info("B2B bank-transfer notification sent to {}", procurementEmail);
@@ -874,14 +924,14 @@ public class EmailService {
     public void sendB2bBankTransferRejectedEmail(String toEmail, String memberName, String quoteRef,
                                                  String reason, String quoteUrl) {
         try {
-            String body = "<p>Hi " + safeName(memberName) + ",</p>"
+            String body = "<p>Hi " + escapeHtml(safeName(memberName)) + ",</p>"
                     + "<p>We were unable to validate the bank-transfer proof for your quote <strong>"
                     + escapeHtml(nullToEmpty(quoteRef)) + "</strong>"
                     + (reason != null && !reason.isBlank() ? " — " + escapeHtml(reason) : "") + ".</p>"
                     + "<p>Please re-submit a valid proof of payment from your quote page"
                     + (quoteUrl != null && !quoteUrl.isBlank()
-                        ? ": <a href=\"" + quoteUrl + "\">" + quoteUrl + "</a>" : ".") + "</p>";
-            send(toEmail, "Action needed: bank-transfer proof for your Buyology B2B order",
+                        ? ": <a href=\"" + escapeHtml(quoteUrl) + "\">" + escapeHtml(quoteUrl) + "</a>" : ".") + "</p>";
+            send(toEmail, "Action needed: bank-transfer proof for your Dithari B2B order",
                     accountEmailHtml("Proof of payment not accepted", body));
             log.info("B2B bank-transfer-rejected email sent to {}", toEmail);
         } catch (IOException e) {
@@ -892,7 +942,7 @@ public class EmailService {
     /**
      * Member confirmation: their bank-transfer proof was validated and the order placed.
      * Includes every line (name, description, qty, lead time, unit price, line total), the
-     * payment terms, the terms &amp; conditions, and both the seller (Buyology) and buyer
+     * payment terms, the terms &amp; conditions, and both the seller (Dithari) and buyer
      * (B2B member) company details.
      */
     @Async
@@ -901,17 +951,17 @@ public class EmailService {
                                         String paymentTerms, String termsAndConditions,
                                         String buyerCompany, String buyerWebsite, String buyerEmail) {
         try {
-            String body = "<p>Hi " + safeName(memberName) + ",</p>"
+            String body = "<p>Hi " + escapeHtml(safeName(memberName)) + ",</p>"
                     + "<p>Your bank-transfer payment has been validated and your order is now placed. "
                     + "Thank you for your business.</p>"
                     + "<p style=\"font-size:13px;color:#6b6b6b;\"><strong>Order:</strong> " + escapeHtml(nullToEmpty(orderRef))
                     + " &nbsp;·&nbsp; <strong>Quote:</strong> " + escapeHtml(nullToEmpty(quoteRef)) + "</p>"
-                    + "<p style=\"margin:16px 0 4px;font-weight:bold;color:#1f1b3a;\">Order summary</p>"
+                    + "<p style=\"margin:16px 0 4px;font-weight:bold;color:#052e22;\">Order summary</p>"
                     + b2bItemsTableHtml(currency, total, lines)
                     + b2bTermsHtml(paymentTerms, termsAndConditions)
                     + b2bPartiesHtml(buyerCompany, buyerWebsite, buyerEmail);
 
-            send(toEmail, "Your Buyology B2B order is placed", accountEmailHtml("Order placed", body));
+            send(toEmail, "Your Dithari B2B order is placed", accountEmailHtml("Order placed", body));
             log.info("B2B order-placed email sent to {}", toEmail);
         } catch (IOException e) {
             log.warn("Could not send B2B order-placed email to {}: {}", toEmail, e.getMessage());
@@ -926,8 +976,8 @@ public class EmailService {
                                                    String productName, int quantity) {
         try {
             String html = loadTemplate("static/b2b-product-request-received.html")
-                    .replace("{{MEMBER_NAME}}", safeName(memberName))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{MEMBER_NAME}}", escapeHtml(safeName(memberName)))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{PRODUCT_NAME}}", escapeHtml(nullToEmpty(productName)))
                     .replace("{{QUANTITY}}", String.valueOf(quantity));
             send(toEmail, "We received your product request", html);
@@ -945,11 +995,11 @@ public class EmailService {
         try {
             String html = loadTemplate("static/b2b-product-request-notification.html")
                     .replace("{{MEMBER_NAME}}", escapeHtml(nullToEmpty(memberName)))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{PRODUCT_NAME}}", escapeHtml(nullToEmpty(productName)))
                     .replace("{{QUANTITY}}", String.valueOf(quantity))
                     .replace("{{MESSAGE}}", escapeHtml(nullToEmpty(message)))
-                    .replace("{{REVIEW_URL}}", nullToEmpty(reviewUrl));
+                    .replace("{{REVIEW_URL}}", escapeHtml(reviewUrl));
             send(procurementEmail, "New B2B product request: " + nullToEmpty(productName), html);
             log.info("B2B product-request notification sent to {}", procurementEmail);
         } catch (Exception e) {
@@ -967,8 +1017,8 @@ public class EmailService {
                                                  String productName, String stageLabel, String note) {
         try {
             String html = loadTemplate("static/b2b-product-request-status-update.html")
-                    .replace("{{MEMBER_NAME}}", safeName(memberName))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{MEMBER_NAME}}", escapeHtml(safeName(memberName)))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{PRODUCT_NAME}}", escapeHtml(nullToEmpty(productName)))
                     .replace("{{STAGE_LABEL}}", escapeHtml(nullToEmpty(stageLabel)))
                     .replace("{{NOTE}}", escapeHtml(nullToEmpty(note)));
@@ -986,8 +1036,8 @@ public class EmailService {
     public void sendRepairReceivedEmail(String toEmail, String customerName, String requestRef, String productName) {
         try {
             String html = loadTemplate("static/repair-request-received.html")
-                    .replace("{{CUSTOMER_NAME}}", safeName(customerName))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(safeName(customerName)))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{PRODUCT_NAME}}", escapeHtml(nullToEmpty(productName)));
             send(toEmail, "We received your repair request", html);
             log.info("Repair received email sent to {}", toEmail);
@@ -1004,12 +1054,12 @@ public class EmailService {
         try {
             String html = loadTemplate("static/repair-request-notification.html")
                     .replace("{{CUSTOMER_NAME}}", escapeHtml(nullToEmpty(customerName)))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{PRODUCT_NAME}}", escapeHtml(nullToEmpty(productName)))
                     .replace("{{BRAND}}", escapeHtml(nullToEmpty(brand)))
                     .replace("{{MODEL}}", escapeHtml(nullToEmpty(model)))
                     .replace("{{DESCRIPTION}}", escapeHtml(nullToEmpty(description)))
-                    .replace("{{REVIEW_URL}}", nullToEmpty(reviewUrl));
+                    .replace("{{REVIEW_URL}}", escapeHtml(reviewUrl));
             send(teamEmail, "New repair request: " + nullToEmpty(productName), html);
             log.info("Repair team notification sent to {}", teamEmail);
         } catch (Exception e) {
@@ -1026,8 +1076,8 @@ public class EmailService {
                                       String productName, String stageLabel, String note) {
         try {
             String html = loadTemplate("static/repair-status-update.html")
-                    .replace("{{CUSTOMER_NAME}}", safeName(customerName))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(safeName(customerName)))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{PRODUCT_NAME}}", escapeHtml(nullToEmpty(productName)))
                     .replace("{{STAGE_LABEL}}", escapeHtml(nullToEmpty(stageLabel)))
                     .replace("{{NOTE}}", escapeHtml(nullToEmpty(note)));
@@ -1045,8 +1095,8 @@ public class EmailService {
                                      String estimatedTime, String note) {
         try {
             String html = loadTemplate("static/repair-price-estimate.html")
-                    .replace("{{CUSTOMER_NAME}}", safeName(customerName))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(safeName(customerName)))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{PRODUCT_NAME}}", escapeHtml(nullToEmpty(productName)))
                     .replace("{{PRICE}}", escapeHtml(money(currency, price)))
                     .replace("{{ESTIMATED_TIME}}", escapeHtml(nullToEmpty(estimatedTime)))
@@ -1066,7 +1116,7 @@ public class EmailService {
         try {
             String html = loadTemplate("static/support-request-received.html")
                     .replace("{{CUSTOMER_NAME}}", escapeHtml(safeName(customerName)))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{SUBJECT}}", escapeHtml(nullToEmpty(subject)));
             send(toEmail, "We received your support ticket", html);
             log.info("Support received email sent to {}", toEmail);
@@ -1086,11 +1136,11 @@ public class EmailService {
             String html = loadTemplate("static/support-request-notification.html")
                     .replace("{{HEADING}}", escapeHtml(nullToEmpty(heading)))
                     .replace("{{CUSTOMER_NAME}}", escapeHtml(safeName(customerName)))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{SUBJECT}}", escapeHtml(nullToEmpty(subject)))
                     .replace("{{CATEGORY}}", escapeHtml(nullToEmpty(category)))
                     .replace("{{BODY}}", escapeHtml(nullToEmpty(body)))
-                    .replace("{{REVIEW_URL}}", nullToEmpty(reviewUrl));
+                    .replace("{{REVIEW_URL}}", escapeHtml(reviewUrl));
             send(teamEmail, nullToEmpty(heading) + ": " + nullToEmpty(requestRef), html);
             log.info("Support team email ({}) sent to {}", heading, teamEmail);
         } catch (Exception e) {
@@ -1105,7 +1155,7 @@ public class EmailService {
         try {
             String html = loadTemplate("static/support-status-update.html")
                     .replace("{{CUSTOMER_NAME}}", escapeHtml(safeName(customerName)))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{SUBJECT}}", escapeHtml(nullToEmpty(subject)))
                     .replace("{{STATUS_LABEL}}", escapeHtml(nullToEmpty(statusLabel)))
                     .replace("{{NOTE}}", escapeHtml(nullToEmpty(note)));
@@ -1123,7 +1173,7 @@ public class EmailService {
         try {
             String html = loadTemplate("static/support-reply.html")
                     .replace("{{CUSTOMER_NAME}}", escapeHtml(safeName(customerName)))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{SUBJECT}}", escapeHtml(nullToEmpty(subject)))
                     .replace("{{REPLY}}", escapeHtml(nullToEmpty(reply)));
             send(toEmail, "Support replied to your ticket: " + nullToEmpty(requestRef), html);
@@ -1143,8 +1193,8 @@ public class EmailService {
         if (toEmail == null || toEmail.isBlank()) return;
         try {
             String html = loadTemplate("static/sell-request-received.html")
-                    .replace("{{CUSTOMER_NAME}}", safeName(customerName))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(safeName(customerName)))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{PRODUCT_NAME}}", escapeHtml(nullToEmpty(productName)));
             send(toEmail, "We received your sell request", html);
             log.info("Sell received email sent to {}", toEmail);
@@ -1162,13 +1212,13 @@ public class EmailService {
         try {
             String html = loadTemplate("static/sell-request-notification.html")
                     .replace("{{CUSTOMER_NAME}}", escapeHtml(nullToEmpty(customerName)))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{PRODUCT_NAME}}", escapeHtml(nullToEmpty(productName)))
                     .replace("{{BRAND}}", escapeHtml(nullToEmpty(brand)))
                     .replace("{{MODEL}}", escapeHtml(nullToEmpty(model)))
                     .replace("{{CONDITION}}", escapeHtml(nullToEmpty(condition)))
                     .replace("{{DESCRIPTION}}", escapeHtml(nullToEmpty(description)))
-                    .replace("{{REVIEW_URL}}", nullToEmpty(reviewUrl));
+                    .replace("{{REVIEW_URL}}", escapeHtml(reviewUrl));
             send(teamEmail, "New sell request: " + nullToEmpty(productName), html);
             log.info("Sell team notification sent to {}", teamEmail);
         } catch (Exception e) {
@@ -1186,8 +1236,8 @@ public class EmailService {
         if (toEmail == null || toEmail.isBlank()) return;
         try {
             String html = loadTemplate("static/sell-status-update.html")
-                    .replace("{{CUSTOMER_NAME}}", safeName(customerName))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(safeName(customerName)))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{PRODUCT_NAME}}", escapeHtml(nullToEmpty(productName)))
                     .replace("{{STAGE_LABEL}}", escapeHtml(nullToEmpty(stageLabel)))
                     .replace("{{NOTE}}", escapeHtml(nullToEmpty(note)));
@@ -1198,7 +1248,7 @@ public class EmailService {
         }
     }
 
-    /** Customer notification: procurement quoted what Buyology will pay, awaiting their approval. */
+    /** Customer notification: procurement quoted what Dithari will pay, awaiting their approval. */
     @Async
     public void sendSellOfferEmail(String toEmail, String customerName, String requestRef,
                                    String productName, String currency, BigDecimal price,
@@ -1206,13 +1256,13 @@ public class EmailService {
         if (toEmail == null || toEmail.isBlank()) return;
         try {
             String html = loadTemplate("static/sell-offer.html")
-                    .replace("{{CUSTOMER_NAME}}", safeName(customerName))
-                    .replace("{{REQUEST_REF}}", nullToEmpty(requestRef))
+                    .replace("{{CUSTOMER_NAME}}", escapeHtml(safeName(customerName)))
+                    .replace("{{REQUEST_REF}}", escapeHtml(requestRef))
                     .replace("{{PRODUCT_NAME}}", escapeHtml(nullToEmpty(productName)))
                     .replace("{{PRICE}}", escapeHtml(money(currency, price)))
                     .replace("{{VALID_FOR}}", escapeHtml(nullToEmpty(validFor)))
                     .replace("{{NOTE}}", escapeHtml(nullToEmpty(note)));
-            send(toEmail, "Your Buyology offer is ready: " + nullToEmpty(productName), html);
+            send(toEmail, "Your Dithari offer is ready: " + nullToEmpty(productName), html);
             log.info("Sell offer email sent to {}", toEmail);
         } catch (Exception e) {
             log.warn("Could not send sell offer email to {}: {}", toEmail, e.getMessage());
@@ -1243,51 +1293,53 @@ public class EmailService {
             long co2Total = (long) co2PerDevice * Math.max(deviceCount, 1);
 
             String discountRow = (discount != null && discount.signum() > 0)
-                    ? "<tr><td style=\"padding:4px 0;color:#16a34a;font-size:14px;\">Discount</td>"
-                      + "<td align=\"right\" style=\"padding:4px 0;color:#16a34a;font-size:14px;\">-"
-                      + money(currency, discount) + "</td></tr>"
+                    ? "<tr><td style=\"padding:4px 0;color:#0b5c44;font-size:14px;\">Discount</td>"
+                      + "<td align=\"right\" style=\"padding:4px 0;color:#0b5c44;font-size:14px;\">-"
+                      + escapeHtml(money(currency, discount)) + "</td></tr>"
                     : "";
             String shippingDisplay = (shipping == null || shipping.signum() == 0)
-                    ? "FREE" : money(currency, shipping);
+                    ? "FREE" : escapeHtml(money(currency, shipping));
 
             // What the opening sentence claims, and a formal notice when money is still owed. Kept as
             // two separate substitutions so a prepaid order renders exactly as it did before.
             String paymentLine = cashOnDelivery
-                    ? "Your order <strong>" + nullToEmpty(orderNumber) + "</strong> is confirmed. "
-                      + "Payment of <strong>" + money(currency, total) + "</strong> is due on delivery."
-                    : "Your payment was successful and your order <strong>" + nullToEmpty(orderNumber)
+                    ? "Your order <strong>" + escapeHtml(orderNumber) + "</strong> is confirmed. "
+                      + "Payment of <strong>" + escapeHtml(money(currency, total)) + "</strong> is due on delivery."
+                    : "Your payment was successful and your order <strong>" + escapeHtml(orderNumber)
                       + "</strong> is confirmed.";
             String paymentNotice = cashOnDelivery
                     ? "<tr><td style=\"padding:16px 32px 0;\">"
                       + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" "
-                      + "style=\"border-collapse:collapse;background:#FFF8E1;border:1px solid #FBBB14;"
+                      + "style=\"border-collapse:collapse;background:#fdf8ee;border:1px solid #ebd5a8;"
                       + "border-radius:8px;\"><tr><td style=\"padding:14px 16px;\">"
-                      + "<p style=\"margin:0 0 4px;color:#402F75;font-size:14px;font-weight:bold;\">"
+                      + "<p style=\"margin:0 0 4px;color:#084734;font-size:14px;font-weight:bold;\">"
                       + "Cash on delivery</p>"
                       + "<p style=\"margin:0;color:#444;font-size:14px;line-height:1.6;\">"
                       + "This order has not been paid for yet. Please have <strong>"
-                      + money(currency, total) + "</strong> ready in cash when your order arrives. "
+                      + escapeHtml(money(currency, total)) + "</strong> ready in cash when your order arrives. "
                       + "Our courier will collect the payment at the door and issue your receipt."
                       + "</p></td></tr></table></td></tr>"
                     : "";
 
             String html = loadTemplate("static/order-confirmation.html")
-                    .replace("{{RECIPIENT_NAME}}", safeName(recipientName))
-                    .replace("{{ORDER_NUMBER}}", nullToEmpty(orderNumber))
-                    .replace("{{ORDER_DATE}}", nullToEmpty(orderDate))
+                    .replace("{{RECIPIENT_NAME}}", escapeHtml(safeName(recipientName)))
+                    .replace("{{ORDER_NUMBER}}", escapeHtml(orderNumber))
+                    .replace("{{ORDER_DATE}}", escapeHtml(orderDate))
                     .replace("{{ITEMS_ROWS}}", buildOrderItemRows(items, currency))
                     .replace("{{DISCOUNT_ROW}}", discountRow)
-                    .replace("{{SUBTOTAL}}", money(currency, subtotal))
+                    .replace("{{SUBTOTAL}}", escapeHtml(money(currency, subtotal)))
                     .replace("{{SHIPPING}}", shippingDisplay)
-                    .replace("{{TOTAL}}", money(currency, total))
+                    .replace("{{TOTAL}}", escapeHtml(money(currency, total)))
+                    // Not escaped here: OrderService hands this over as HTML, escaped line by line with
+                    // <br/> between the lines. Escaping it again would print the tags in the email.
                     .replace("{{DELIVERY_ADDRESS}}", nullToEmpty(deliveryAddress))
-                    .replace("{{ESTIMATED_DELIVERY}}", nullToEmpty(estimatedDelivery))
+                    .replace("{{ESTIMATED_DELIVERY}}", escapeHtml(estimatedDelivery))
                     .replace("{{CO2_TOTAL}}", String.valueOf(co2Total))
                     .replace("{{CO2_PER_DEVICE}}", String.valueOf(co2PerDevice))
-                    .replace("{{ORDER_URL}}", nullToEmpty(orderUrl))
+                    .replace("{{ORDER_URL}}", escapeHtml(orderUrl))
                     .replace("{{PAYMENT_LINE}}", paymentLine)
                     .replace("{{PAYMENT_NOTICE}}", paymentNotice);
-            send(toEmail, "Your Buyology order " + nullToEmpty(orderNumber) + " is confirmed", html);
+            send(toEmail, "Your Dithari order " + nullToEmpty(orderNumber) + " is confirmed", html);
             log.info("Order confirmation email sent to {}", toEmail);
         } catch (Exception e) {
             log.warn("Could not send order confirmation email to {}: {}", toEmail, e.getMessage());
@@ -1315,7 +1367,7 @@ public class EmailService {
             String title, message, badge, color;
             switch (statusName == null ? "" : statusName) {
                 case "PACKAGING" -> {
-                    badge = "Packing"; color = "#7c5cff";
+                    badge = "Packing"; color = "#a16207";
                     title = "We're packing your order";
                     message = "your items are being carefully prepared for dispatch.";
                 }
@@ -1339,20 +1391,20 @@ public class EmailService {
                     message = "your order is in transit and heading to your address.";
                 }
                 case "DELIVERED" -> {
-                    badge = "Delivered"; color = "#16a34a";
+                    badge = "Delivered"; color = "#0b5c44";
                     title = "Your order has been delivered";
                     message = "your order has been delivered. We hope you love it — enjoy!";
                 }
                 default -> { return; }
             }
             String html = loadTemplate("static/order-status-update.html")
-                    .replace("{{RECIPIENT_NAME}}", safeName(recipientName))
+                    .replace("{{RECIPIENT_NAME}}", escapeHtml(safeName(recipientName)))
                     .replace("{{STATUS_TITLE}}", title)
                     .replace("{{STATUS_MESSAGE}}", message)
                     .replace("{{STATUS_BADGE}}", badge)
                     .replace("{{STATUS_COLOR}}", color)
-                    .replace("{{ORDER_NUMBER}}", nullToEmpty(orderNumber))
-                    .replace("{{ORDER_URL}}", nullToEmpty(orderUrl));
+                    .replace("{{ORDER_NUMBER}}", escapeHtml(orderNumber))
+                    .replace("{{ORDER_URL}}", escapeHtml(orderUrl));
             send(toEmail, "Order " + nullToEmpty(orderNumber) + " — " + title, html);
             log.info("Order status ({}) email sent to {}", statusName, toEmail);
         } catch (Exception e) {
@@ -1366,14 +1418,14 @@ public class EmailService {
         for (OrderEmailItem it : items) {
             sb.append("<tr>")
               // Item name + a "Qty x Unit price" line beneath it (invoice detail).
-              .append("<td style=\"padding:10px 0;border-bottom:1px solid #f1f0f8;\">")
+              .append("<td style=\"padding:10px 0;border-bottom:1px solid #fdf8ee;\">")
               .append("<span style=\"color:#333;font-size:14px;\">").append(escapeHtml(it.name())).append("</span>")
               .append("<br/><span style=\"color:#999;font-size:12px;\">")
-              .append(it.quantity()).append(" &times; ").append(money(currency, it.unitPrice()))
+              .append(it.quantity()).append(" &times; ").append(escapeHtml(money(currency, it.unitPrice())))
               .append("</span>")
               .append("</td>")
-              .append("<td align=\"right\" valign=\"top\" style=\"padding:10px 0;color:#333;font-size:14px;border-bottom:1px solid #f1f0f8;white-space:nowrap;\">")
-              .append(money(currency, it.lineTotal()))
+              .append("<td align=\"right\" valign=\"top\" style=\"padding:10px 0;color:#333;font-size:14px;border-bottom:1px solid #fdf8ee;white-space:nowrap;\">")
+              .append(escapeHtml(money(currency, it.lineTotal())))
               .append("</td></tr>");
         }
         return sb.toString();
@@ -1406,7 +1458,7 @@ public class EmailService {
                     .replace("{{MESSAGE_BODY}}", bodyHtml)
                     .replace("{{ORDER_NUMBER}}", escapeHtml(nullToEmpty(orderNumber)))
                     .replace("{{ORDER_TOTAL}}", escapeHtml(nullToEmpty(orderTotal)))
-                    .replace("{{REPAY_URL}}", nullToEmpty(repayUrl));
+                    .replace("{{REPAY_URL}}", escapeHtml(repayUrl));
             send(toEmail, subject, html);
             return true;
         } catch (Exception e) {
@@ -1430,18 +1482,23 @@ public class EmailService {
         }
     }
 
-    /** Returns provider acceptance; durable partnership queue handles retries after commit. */
-    public boolean sendPartnershipReceivedEmail(String email, String name, String company, String reference) {
+    /**
+     * Returns provider acceptance; durable partnership queue handles retries after commit.
+     *
+     * <p>Nothing the applicant typed goes into this email except the address it is sent to. The form is
+     * public and checks nobody's address, so a name or company echoed back let anyone send Dithari-branded
+     * mail with their own text ("call this number", a link) to any inbox.
+     */
+    public boolean sendPartnershipReceivedEmail(String email, String reference) {
         try {
             String html = accountEmailHtml("Your partnership request is received",
-                    "<p>Hello " + escapeHtml(safeName(name)) + ",</p>"
-                    + "<p>Thank you for applying to become a Buyology partner. We have received the qualification form for <strong>"
-                    + escapeHtml(company) + "</strong>.</p>"
+                    "<p>Hello,</p>"
+                    + "<p>Thank you for applying to become a Dithari partner. We have received your qualification form.</p>"
                     + "<p>Our team will review your business profile, capabilities and preferred partnership. If your profile meets our requirements, we will contact you for a detailed business discussion followed by a final meeting and MOU discussion.</p>"
                     + "<p>Your request reference: <strong>" + escapeHtml(reference) + "</strong></p>"
                     + "<p>This confirms receipt of your application and does not constitute partnership approval.</p>")
-                    .replace("#FBBB14", "#FFBE12").replace("support@buyology.com", "support@buyology.online");
-            send(email, "We received your Buyology partnership request", html);
+;
+            send(email, "We received your Dithari partnership request", html);
             return true;
         } catch (Exception e) {
             log.warn("Partnership confirmation failed for request {}: {}", reference, e.getMessage());
@@ -1455,7 +1512,7 @@ public class EmailService {
     public InvitationOutcome sendPartnershipInvitationEmail(String email, String subject, String html) {
         Mail mail = new Mail(new Email(sendGridProps.getFromEmail(), sendGridProps.getFromName()),
                 subject, new Email(email), new Content("text/html", html));
-        mail.setReplyTo(new Email("support@buyology.online", "Buyology Partnerships"));
+        mail.setReplyTo(new Email("support@dithari.com", "Dithari Partnerships"));
         // Keep the reviewed HTTPS links intact. The account's branded click-tracking
         // host has a certificate mismatch; recipients must go straight to the form.
         ClickTrackingSetting clickTracking = new ClickTrackingSetting();
@@ -1479,9 +1536,16 @@ public class EmailService {
         }
     }
 
+    /**
+     * For every value that goes into an email as text. Stored text is plain, and plain text can hold
+     * anything: {@code HtmlSanitizer.stripHtml} decodes "&amp;lt;b&amp;gt;" back to a real tag, and
+     * the public forms store what they are sent. Quotes are included because several tokens land
+     * inside an href. Not for the subject line, which is not HTML.
+     */
     private static String escapeHtml(String s) {
         if (s == null) return "";
-        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\"", "&quot;").replace("'", "&#39;");
     }
 
     private static String safeName(String name) {
@@ -1489,23 +1553,49 @@ public class EmailService {
     }
 
     /** Minimal branded HTML wrapper for transactional account emails. */
-    private static String accountEmailHtml(String heading, String bodyHtml) {
-        return "<!DOCTYPE html><html><body style=\"margin:0;background:#f5f4fb;font-family:Arial,Helvetica,sans-serif;\">"
-                + "<table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr><td align=\"center\" style=\"padding:24px;\">"
-                + "<table width=\"560\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#ffffff;border-radius:16px;overflow:hidden;\">"
-                + "<tr><td style=\"background:#402F75;padding:24px 32px;\">"
-                + "<span style=\"color:#FBBB14;font-size:22px;font-weight:bold;letter-spacing:1px;\">BUYOLOGY</span></td></tr>"
+    /** The Dithari icon (hosted on web.dithari.com) and wordmark, for every email header. */
+    public static final String BRAND_ICON_URL =
+            "https://web.dithari.com/images/6837960fb1b251855c2e3f7d_dithari-20logo-20256x256.png";
+    private static final String BRAND_LOGO_HTML =
+            "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" align=\"center\" style=\"margin:0 auto;\"><tr>"
+            + "<td style=\"padding:0 10px 0 0;vertical-align:middle;\"><img src=\"" + BRAND_ICON_URL + "\" width=\"36\" height=\"36\" alt=\"\" "
+            + "style=\"display:block;width:36px;height:36px;border:0;border-radius:9px;\" /></td>"
+            + "<td style=\"vertical-align:middle;font-family:Arial,Helvetica,sans-serif;font-size:26px;line-height:1;font-weight:700;"
+            + "letter-spacing:0.3px;color:#084734;\">Dithari</td></tr></table>";
+
+    private String accountEmailHtml(String heading, String bodyHtml) {
+        return "<!DOCTYPE html><html><body style=\"margin:0;background:#fbf1dd;font-family:Arial,Helvetica,sans-serif;\">"
+                + "<table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#fbf1dd;\"><tr><td align=\"center\" style=\"padding:24px;\">"
+                + "<table width=\"560\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#ffffff;border-radius:16px;overflow:hidden;max-width:560px;width:100%;\">"
+                + "<tr><td align=\"center\" style=\"background:#f7e7c7;padding:24px 32px;\">" + BRAND_LOGO_HTML + "</td></tr>"
                 + "<tr><td style=\"padding:28px 32px;color:#2b2b2b;font-size:15px;line-height:1.6;\">"
-                + "<h2 style=\"margin:0 0 12px;color:#402F75;font-size:20px;\">" + heading + "</h2>"
+                + "<h2 style=\"margin:0 0 12px;color:#052e22;font-size:20px;\">" + heading + "</h2>"
                 + bodyHtml
-                + "<p style=\"margin-top:24px;color:#888;font-size:12px;\">Buyology FZ Trading LLC · United Arab Emirates · support@buyology.com</p>"
-                + "</td></tr></table></td></tr></table></body></html>";
+                + "</td></tr>"
+                + "<tr><td align=\"center\" style=\"background:#fdf8ee;border-top:1px solid #f1e4c4;padding:18px 32px;"
+                + "color:#5c6b63;font-size:12px;line-height:1.6;\">" + LegalFooter.line(legalName, legalAddress) + " · "
+                + "<a href=\"mailto:support@dithari.com\" style=\"color:#084734;\">support@dithari.com</a></td></tr>"
+                + "</table></td></tr></table></body></html>";
     }
 
     private String loadTemplate(String classpathPath) throws IOException {
         ClassPathResource resource = new ClassPathResource(classpathPath);
         try (InputStream in = resource.getInputStream()) {
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            return LegalFooter.fill(new String(in.readAllBytes(), StandardCharsets.UTF_8)
+                    .replace("{{WEB_BASE_URL}}", webBase()), legalName, legalAddress);
         }
+    }
+
+    /**
+     * The store's address without a trailing slash, for links and images in templates. It goes into
+     * href and src attributes unescaped, so anything but a plain http(s) address (a quote, a space, a
+     * javascript: scheme) falls back to the default, as EmailOptOutController's link does.
+     */
+    private String webBase() {
+        String base = webBaseUrl == null || webBaseUrl.isBlank() ? DEFAULT_WEB_BASE_URL : webBaseUrl.trim();
+        if (!base.matches("https?://[A-Za-z0-9.-]+(:\\d+)?(/[A-Za-z0-9._~/-]*)?")) {
+            base = DEFAULT_WEB_BASE_URL;
+        }
+        return base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
     }
 }

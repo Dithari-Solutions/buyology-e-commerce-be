@@ -1,6 +1,7 @@
 package com.buyology.ecommerce.review.service;
 
 import com.buyology.ecommerce.order.domain.Order;
+import com.buyology.ecommerce.order.domain.OrderItem;
 import com.buyology.ecommerce.order.domain.enums.OrderStatus;
 import com.buyology.ecommerce.order.exception.OrderNotFoundException;
 import com.buyology.ecommerce.order.repository.OrderRepository;
@@ -19,7 +20,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 /**
  * Handles post-delivery rating: 5-star courier rating plus optional product reviews.
@@ -76,6 +79,8 @@ public class CourierRatingService {
                     "You have already submitted a rating for this order.");
         }
 
+        requireReviewableProducts(order, request);
+
         // Save courier rating
         CourierRating courierRating = new CourierRating();
         courierRating.setOrderId(orderId);
@@ -115,13 +120,36 @@ public class CourierRatingService {
             review.setProduct(product);
             review.setUser(user);
             review.setRating(entry.getStars());
-            review.setBody(entry.getBody());
+            review.setBody(com.buyology.ecommerce.common.utils.HtmlSanitizer.stripHtml(entry.getBody()));
             review.setIsVerifiedPurchase(true);
             review.setStatus(ModerationStatus.PENDING);
             productReviewRepo.save(review);
 
             log.info("[Rating] Product review saved productId={} userId={} stars={}",
                     entry.getProductId(), userId, entry.getStars());
+        }
+    }
+
+    /**
+     * These reviews are saved as verified purchases, which is only true of what was on this order.
+     * Checked before anything is written.
+     *
+     * <p>{@link ReviewContentFilter} is left out on purpose. It refuses everyday text, "I got it on time"
+     * and much ordinary Arabic among it, and here a refusal would cost the courier their stars too, with
+     * no message the app shows. These reviews wait for a person in PENDING whatever they say, so nothing
+     * it would catch can reach the storefront.
+     */
+    private void requireReviewableProducts(Order order, PostDeliveryRatingRequest request) {
+        if (request.getProductRatings() == null || request.getProductRatings().isEmpty()) {
+            return;
+        }
+        Set<UUID> onTheOrder = order.getItems().stream()
+                .map(OrderItem::getProductId)
+                .collect(Collectors.toSet());
+        for (PostDeliveryRatingRequest.ProductRatingEntry entry : request.getProductRatings()) {
+            if (!onTheOrder.contains(entry.getProductId())) {
+                throw new IllegalArgumentException("You can only review products from this order.");
+            }
         }
     }
 }

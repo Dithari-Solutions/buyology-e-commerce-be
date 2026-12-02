@@ -3,6 +3,7 @@ package com.buyology.ecommerce.sell.service;
 import com.buyology.ecommerce.auth.domain.AuthCredentials;
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
 import com.buyology.ecommerce.common.service.EmailService;
+import com.buyology.ecommerce.common.utils.FileValidationUtils;
 import com.buyology.ecommerce.currency.service.CurrencyExchangeService;
 import com.buyology.ecommerce.infrastructure.external.ContaboObjectService;
 import com.buyology.ecommerce.payment.dto.CourierFeeChargeRequest;
@@ -346,7 +347,7 @@ public class SellService {
             SellPayoutMethod chosen = (payoutMethod == null) ? SellPayoutMethod.STORE_CASH : payoutMethod;
             if (chosen == SellPayoutMethod.WALLET_CREDIT) {
                 throw new IllegalArgumentException(
-                        "Buyology wallet credit is coming soon — please choose to collect your payment at the store.");
+                        "Dithari wallet credit is coming soon — please choose to collect your payment at the store.");
             }
             request.setPayoutMethod(chosen);
         }
@@ -603,7 +604,7 @@ public class SellService {
         request.setAdminUnread(false);
         request.setCustomerUnread(true);
         request = sellRepo.save(request);
-        emailStatus(request, "Your payment has been handed over. Thanks for selling to Buyology!");
+        emailStatus(request, "Your payment has been handed over. Thanks for selling to Dithari!");
         return toResponse(request);
     }
 
@@ -680,23 +681,17 @@ public class SellService {
         for (MultipartFile image : images) {
             if (image == null || image.isEmpty()) continue;
             if (keys.size() >= MAX_IMAGES) break;
-            String filename = image.getOriginalFilename();
-            if (filename == null || filename.isBlank()) filename = "image";
-            String key = "sell-requests/" + UUID.randomUUID() + "/" + filename;
-            keys.add(contaboObjectService.uploadFile(key, image));
+            FileValidationUtils.CustomerImage checked = FileValidationUtils.inspectCustomerImage(image);
+            // Generated, never the client's: these keys are stored newline-joined, and a file name
+            // carrying a line feed would otherwise become a second key of the customer's choosing.
+            String key = "sell-requests/" + UUID.randomUUID() + "/image." + checked.extension();
+            keys.add(contaboObjectService.uploadFile(key, image, checked.contentType()));
         }
         return keys.isEmpty() ? null : String.join("\n", keys);
     }
 
     private SellRequestResponse toResponse(SellRequest request) {
-        List<String> imageUrls = new ArrayList<>();
-        if (request.getImageKeys() != null && !request.getImageKeys().isBlank()) {
-            for (String key : request.getImageKeys().split("\n")) {
-                if (key != null && !key.isBlank()) {
-                    imageUrls.add(contaboObjectService.getPresignedUrl(key.trim()));
-                }
-            }
-        }
+        List<String> imageUrls = contaboObjectService.getPresignedUrlsUnder("sell-requests/", request.getImageKeys());
         String branchName = null;
         String branchAddress = null;
         if (request.getStoreLocationId() != null) {

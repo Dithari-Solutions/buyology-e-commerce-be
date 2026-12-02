@@ -131,8 +131,11 @@ public class AdminUserController {
         return adminUserService.listUsers(page, size, search);
     }
 
+    // The dashboard header and profile page read the signed-in account through this route, so a
+    // supplier keeps that for their own record and nobody else's.
     @Operation(summary = "Get full user detail by authCredentialId — includes profile, favorites, and active cart")
-    @PreAuthorize("hasRole('SUPERADMIN') or hasAuthority('user:read') or @rbacPolicy.legacyAdmin()")
+    @PreAuthorize("hasRole('SUPERADMIN') or hasAuthority('user:read') or @rbacPolicy.legacyAdmin() "
+            + "or (hasRole('SUPPLIER') and @accountAccess.ownsCredential(#authCredentialId))")
     @GetMapping("/{authCredentialId}")
     public ResponseEntity<ApiResponse<AdminUserDetailResponse>> getUserDetail(
             @PathVariable UUID authCredentialId) {

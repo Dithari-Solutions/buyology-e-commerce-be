@@ -5,12 +5,15 @@ import com.buyology.ecommerce.order.domain.enums.OrderStatus;
 import com.buyology.ecommerce.order.repository.OrderRepository;
 import com.buyology.ecommerce.order.service.OrderService;
 import com.buyology.ecommerce.quiqup.config.QuiqupProperties;
+import com.buyology.ecommerce.quiqup.dto.QuiqupApiResult;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.util.Locale;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Turns an inbound Quiqup webhook into a change to the customer's order.
@@ -29,16 +32,34 @@ public class QuiqupDeliveryStatusService {
 
     private static final Logger log = LoggerFactory.getLogger(QuiqupDeliveryStatusService.class);
 
+    /** What {@link QuiqupOrderMapper#partnerOrderId} mints, and nothing else. */
+    private static final Pattern PARTNER_REFERENCE = Pattern.compile("BUY-[0-9A-Fa-f]{8}");
+
     private final QuiqupProperties props;
     private final OrderRepository orderRepo;
     private final OrderService orderService;
+    private final QuiqupClient client;
 
     public QuiqupDeliveryStatusService(QuiqupProperties props,
                                        OrderRepository orderRepo,
-                                       OrderService orderService) {
+                                       OrderService orderService,
+                                       QuiqupClient client) {
         this.props = props;
         this.orderRepo = orderRepo;
         this.orderService = orderService;
+        this.client = client;
+    }
+
+    /**
+     * Quiqup's own record did not show the cancellation an event reported, so nothing moved.
+     *
+     * <p>The one failure a retry can fix, which is why it is its own type: the controller answers
+     * with a status that asks Quiqup to deliver again, where anything else is recorded and dropped.
+     */
+    public static class PartnerCancelUnconfirmed extends RuntimeException {
+        public PartnerCancelUnconfirmed(String message) {
+            super(message);
+        }
     }
 
     /**
@@ -47,6 +68,7 @@ public class QuiqupDeliveryStatusService {
      * @param root      the parsed body
      * @param eventType the event name the controller already extracted, used when the body carries
      *                  no separate status field
+     * @throws PartnerCancelUnconfirmed when a cancellation could not be confirmed with Quiqup
      */
     public void apply(JsonNode root, String eventType) {
         if (!props.getDispatch().isEnabled()) {
@@ -72,6 +94,9 @@ public class QuiqupDeliveryStatusService {
                     order.getId(), quiqupStatus);
             return;
         }
+        if (target == OrderStatus.CANCELLED && !isFinished(order)) {
+            requireJobReadsCancelled(order, quiqupStatus);
+        }
         boolean moved = orderService.syncStatusFromDeliveryPartner(
                 order.getId(), target, QuiqupStatusMapper.trackingNote(quiqupStatus));
         if (!moved) {
@@ -89,6 +114,32 @@ public class QuiqupDeliveryStatusService {
                         .ifPresent(fresh -> orderService.recordPostCancellationMovement(
                                 fresh.getId(), quiqupStatus));
             }
+        }
+    }
+
+    /** Finished orders ignore further events, so a cancel for one is not worth a call. */
+    private static boolean isFinished(Order order) {
+        return order.getStatus() == OrderStatus.DELIVERED || order.getStatus() == OrderStatus.CANCELLED
+                || order.getStatus() == OrderStatus.FAILED;
+    }
+
+    /**
+     * A partner cancellation refunds the customer, so Quiqup's own record has to agree first.
+     *
+     * <p>The same discipline as {@link QuiqupCancelService}: only a job that reads as cancelled lets
+     * money leave. If Quiqup cannot be asked, or the job reads otherwise, nothing moves and the order
+     * stays as it is. A retry can fix that, so the delivery is sent back to Quiqup to try again; it
+     * is on record in the meantime and can be replayed from their delivery-logs.
+     */
+    private void requireJobReadsCancelled(Order order, String quiqupStatus) {
+        QuiqupApiResult job = client.request("GET",
+                QuiqupClient.fillPath(props.getPaths().getGet(), order.getQuiqupOrderId()), null);
+        String state = job != null && job.ok() ? QuiqupCancelService.extractState(job) : null;
+        if (QuiqupStatusMapper.toOrderStatus(state) != OrderStatus.CANCELLED) {
+            log.error("[QUIQUP] Order {}: event says '{}' but job {} reads as '{}'{}; neither the order "
+                            + "nor its refund moved", order.getId(), quiqupStatus, order.getQuiqupOrderId(),
+                    state, job == null ? "" : " (HTTP " + job.status() + ")");
+            throw new PartnerCancelUnconfirmed("job " + order.getQuiqupOrderId() + " does not read as cancelled");
         }
     }
 
@@ -133,13 +184,18 @@ public class QuiqupDeliveryStatusService {
      * prefix match and could in principle hit more than one order. It is used only when Quiqup's
      * own id did not resolve, and an ambiguous match is treated as no match — moving the wrong
      * customer's order is far worse than failing to move the right one.
+     *
+     * <p>The value comes from outside, so it must be exactly what we mint before it goes near a
+     * query, and the query is a range over the primary key rather than a pattern. An order with no
+     * Quiqup job is not ours to move on an event, however well the prefix fits it.
      */
     private Order resolveByPartnerReference(String reference) {
-        if (reference == null || !reference.startsWith("BUY-") || reference.length() < 12) {
+        if (reference == null || !PARTNER_REFERENCE.matcher(reference).matches()) {
             return null;
         }
-        String prefix = reference.substring(4).toLowerCase();
-        var matches = orderRepo.findByIdPrefix(prefix);
+        String prefix = reference.substring(4).toLowerCase(Locale.ROOT);
+        var matches = orderRepo.findByIdBetween(UUID.fromString(prefix + "-0000-0000-0000-000000000000"),
+                UUID.fromString(prefix + "-ffff-ffff-ffff-ffffffffffff"));
         if (matches.size() != 1) {
             if (matches.size() > 1) {
                 log.error("[QUIQUP] Reference {} matched {} orders; refusing to guess",
@@ -147,7 +203,13 @@ public class QuiqupDeliveryStatusService {
             }
             return null;
         }
-        return matches.get(0);
+        Order match = matches.get(0);
+        if (match.getQuiqupOrderId() == null || match.getQuiqupOrderId().isBlank()) {
+            log.warn("[QUIQUP] Reference {} names order {}, which has no Quiqup job; ignoring it",
+                    reference, match.getId());
+            return null;
+        }
+        return match;
     }
 
     /** The delivery status a body carries, falling back to the event name. */

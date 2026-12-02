@@ -226,6 +226,179 @@ class CartLifecycleTest {
         assertEquals(Cart.CartStatus.ACTIVE, checkedOut.getStatus());
     }
 
+    // ── Ticking a line is an edit like any other ─────────────────────────────
+
+    @Test
+    void tickingALineOnACheckedOutCartResumesItLikeEveryOtherEdit() {
+        // This used to change the line in place, which is how a basket could be changed underneath a
+        // checkout already under way: the cart stayed CHECKED_OUT, so createOrder had no way to know.
+        Cart checkedOut = cart(Cart.CartStatus.CHECKED_OUT);
+        CartItem line = line(1);
+        line.setCart(checkedOut);
+        line.setSelected(false);
+        line.setTotalPrice(new java.math.BigDecimal("20000.00"));
+        noActiveCart();
+        when(cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(
+                credentialId, Cart.CartStatus.CHECKED_OUT)).thenReturn(Optional.of(checkedOut));
+        when(cartItemRepository.findById(line.getId())).thenReturn(Optional.of(line));
+
+        ResponseEntity<?> response = service.setItemSelection(credentialId, line.getId(), true);
+
+        assertEquals(200, response.getStatusCode().value());
+        assertTrue(line.isSelected());
+        assertEquals(Cart.CartStatus.ACTIVE, checkedOut.getStatus());
+        verify(cartRepository).lockForEdit(checkedOut);
+    }
+
+    @Test
+    void aLineFromAnotherCartIsNotFoundAndIsNotTouched() {
+        Cart mine = cart(Cart.CartStatus.ACTIVE);
+        CartItem foreign = line(1);
+        foreign.setCart(cart(Cart.CartStatus.ACTIVE));
+        when(cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(
+                credentialId, Cart.CartStatus.ACTIVE)).thenReturn(Optional.of(mine));
+        when(cartItemRepository.findById(foreign.getId())).thenReturn(Optional.of(foreign));
+
+        ResponseEntity<?> response = service.setItemSelection(credentialId, foreign.getId(), false);
+
+        assertEquals(404, response.getStatusCode().value());
+        assertTrue(foreign.isSelected(), "the line keeps its state");
+    }
+
+    @Test
+    void withNoCartAtAllTheAnswerIsStillNotFound() {
+        noActiveCart();
+        when(cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(
+                credentialId, Cart.CartStatus.CHECKED_OUT)).thenReturn(Optional.empty());
+
+        assertEquals(404, service.setItemSelection(credentialId, UUID.randomUUID(), true)
+                .getStatusCode().value());
+    }
+
+    // ── Every write holds the lock, and judges the cart by what the lock returned ──
+
+    @Test
+    void readingTheCartHoldsItsLockBecauseReadingCanWrite() {
+        // Rendering re-prices the lines and corrects the total, so a read is a writer.
+        Cart active = cart(Cart.CartStatus.ACTIVE);
+        when(cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(
+                credentialId, Cart.CartStatus.ACTIVE)).thenReturn(Optional.of(active));
+
+        service.getCart(credentialId, null, null);
+
+        verify(cartRepository).lockForEdit(active);
+    }
+
+    @Test
+    void anEditQueuedBehindAPaymentDoesNotReviveTheCartItClosed() {
+        // The lookup found it ACTIVE. While this request waited for the lock the payment settled and
+        // closed it. Editing it now would lose the shopper's change in a cart nothing will read.
+        Cart closing = cart(Cart.CartStatus.ACTIVE);
+        when(cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(
+                credentialId, Cart.CartStatus.ACTIVE)).thenReturn(Optional.of(closing));
+        when(cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(
+                credentialId, Cart.CartStatus.CHECKED_OUT)).thenReturn(Optional.empty());
+        doAnswer(call -> {
+            closing.setStatus(Cart.CartStatus.ABANDONED);
+            return null;
+        }).when(cartRepository).lockForEdit(closing);
+
+        assertEquals(404, service.removeItem(credentialId, UUID.randomUUID()).getStatusCode().value());
+        assertEquals(Cart.CartStatus.ABANDONED, closing.getStatus());
+    }
+
+    @Test
+    void aReadThatQueuedBehindACheckoutDoesNotUndoIt() {
+        // The cart was ACTIVE when this read looked and CHECKED_OUT once it held the lock. Resuming it
+        // here would flip it back between POST /checkout and the POST /orders right behind it, and the
+        // order would be refused because a page happened to load.
+        Cart raced = cart(Cart.CartStatus.ACTIVE);
+        when(cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(
+                credentialId, Cart.CartStatus.ACTIVE)).thenReturn(Optional.of(raced));
+        doAnswer(call -> {
+            raced.setStatus(Cart.CartStatus.CHECKED_OUT);
+            return null;
+        }).when(cartRepository).lockForEdit(raced);
+
+        var shown = body(service.getCart(credentialId, null, null));
+
+        assertEquals(raced.getId(), shown.getId());
+        assertEquals(Cart.CartStatus.CHECKED_OUT, raced.getStatus());
+    }
+
+    @Test
+    void aCheckoutThatWonTheRaceIsEditedAsTheCheckedOutCartItNowIs() {
+        // The lookup found it ACTIVE; under the lock it is CHECKED_OUT. Same cart, and the edit means
+        // the shopper is no longer checking out, so it is resumed rather than refused.
+        Cart raced = cart(Cart.CartStatus.ACTIVE);
+        when(cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(
+                credentialId, Cart.CartStatus.ACTIVE)).thenReturn(Optional.of(raced));
+        when(cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(
+                credentialId, Cart.CartStatus.CHECKED_OUT)).thenReturn(Optional.of(raced));
+        doAnswer(call -> {
+            if (raced.getStatus() == Cart.CartStatus.ACTIVE) raced.setStatus(Cart.CartStatus.CHECKED_OUT);
+            return null;
+        }).when(cartRepository).lockForEdit(raced);
+        CartItem line = line(1);
+        line.setCart(raced);
+        line.setTotalPrice(new java.math.BigDecimal("10.00"));
+        when(cartItemRepository.findById(line.getId())).thenReturn(Optional.of(line));
+
+        ResponseEntity<?> response = service.setAllSelection(credentialId, true);
+
+        assertEquals(200, response.getStatusCode().value());
+        assertEquals(Cart.CartStatus.ACTIVE, raced.getStatus());
+    }
+
+    // ── A total that drifted corrects itself on the next read ─────────────────
+
+    @Test
+    void aReadCorrectsAStoredTotalThatDriftedFromItsLines() {
+        // Without this a checkout refused over a drifted total could never succeed: the shopper
+        // reloads the basket, sees the same wrong figure, and is refused again.
+        Cart drifted = cart(Cart.CartStatus.ACTIVE);
+        drifted.setTotalPrice(new java.math.BigDecimal("10.00"));
+        CartItem laptop = line(1);
+        laptop.setCart(drifted);
+        laptop.setTotalPrice(new java.math.BigDecimal("20000.00"));
+        laptop.setUnitPrice(new java.math.BigDecimal("20000.00"));
+        laptop.setProduct(new com.buyology.ecommerce.product.domain.Product());
+        CartItem unticked = line(1);
+        unticked.setCart(drifted);
+        unticked.setSelected(false);
+        unticked.setTotalPrice(new java.math.BigDecimal("500.00"));
+        unticked.setUnitPrice(new java.math.BigDecimal("500.00"));
+        unticked.setProduct(new com.buyology.ecommerce.product.domain.Product());
+        when(cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(
+                credentialId, Cart.CartStatus.ACTIVE)).thenReturn(Optional.of(drifted));
+        when(cartItemRepository.findByCartId(drifted.getId())).thenReturn(List.of(laptop, unticked));
+
+        var cart = body(service.getCart(credentialId, null, null));
+
+        assertEquals(0, new java.math.BigDecimal("20000.00").compareTo(cart.getTotalPrice()),
+                "the true total of the SELECTED lines");
+        assertEquals(0, new java.math.BigDecimal("20000.00").compareTo(drifted.getTotalPrice()));
+        verify(cartRepository).save(drifted);
+    }
+
+    @Test
+    void aReadOfAnHonestCartWritesNothing() {
+        Cart honest = cart(Cart.CartStatus.ACTIVE);
+        honest.setTotalPrice(new java.math.BigDecimal("500.00"));
+        CartItem line = line(1);
+        line.setCart(honest);
+        line.setTotalPrice(new java.math.BigDecimal("500.00"));
+        line.setUnitPrice(new java.math.BigDecimal("500.00"));
+        line.setProduct(new com.buyology.ecommerce.product.domain.Product());
+        when(cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(
+                credentialId, Cart.CartStatus.ACTIVE)).thenReturn(Optional.of(honest));
+        when(cartItemRepository.findByCartId(honest.getId())).thenReturn(List.of(line));
+
+        service.getCart(credentialId, null, null);
+
+        verify(cartRepository, never()).save(any(Cart.class));
+    }
+
     // ── helpers ──────────────────────────────────────────────────────────────
 
     private void noActiveCart() {

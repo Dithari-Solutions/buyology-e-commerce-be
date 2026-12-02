@@ -26,7 +26,8 @@ import java.util.UUID;
  * least need it. What makes that safe is that the endpoint cannot be steered: the caller supplies a
  * question and a conversation id, and nothing else — no history, no prompt, no model, no
  * parameters. Cost and abuse are bounded by the ASSISTANT rate-limit tier (per IP), the
- * per-conversation message ceiling and the per-visitor daily conversation cap.
+ * per-conversation message ceiling, the per-visitor daily conversation cap and, for the total,
+ * the daily message budget.
  *
  * <p>When a signed-in customer happens to be chatting, their id is recorded on the conversation so
  * support can tie a transcript to an account. It changes nothing about the answer.

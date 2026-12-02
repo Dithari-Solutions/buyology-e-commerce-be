@@ -18,6 +18,15 @@ public class Cart {
     @GeneratedValue
     private UUID id;
 
+    /**
+     * Optimistic-locking version, the net under the row lock: see {@code CartRowLock}. Every cart
+     * write takes that lock first, so this should never fire; if a writer forgets it, the conflict is
+     * an error somebody can see instead of a stored total that is quietly wrong.
+     */
+    @Version
+    @Column(name = "version", nullable = false)
+    private Long version;
+
     @ManyToOne(fetch = FetchType.LAZY, optional = false)
     @JoinColumn(name = "auth_credential_id", nullable = false)
     private AuthCredentials authCredential;
@@ -84,6 +93,8 @@ public class Cart {
 
     public UUID getId() { return id; }
     public void setId(UUID id) { this.id = id; }
+
+    public Long getVersion() { return version; }
 
     public AuthCredentials getAuthCredential() { return authCredential; }
     public void setAuthCredential(AuthCredentials authCredential) { this.authCredential = authCredential; }

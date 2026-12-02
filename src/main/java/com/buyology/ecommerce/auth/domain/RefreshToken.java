@@ -5,8 +5,20 @@ import java.time.Instant;
 import java.util.UUID;
 
 @Entity
-@Table(name = "refresh_tokens")
+@Table(name = "refresh_tokens", indexes = @Index(name = "idx_refresh_tokens_family", columnList = "family_id"))
 public class RefreshToken {
+
+    /**
+     * Why a token stopped being usable. Only {@link #ROTATED} earns the reuse grace in
+     * {@code TokenService.rotateTokens}: the other reasons mean someone ended the session on purpose.
+     */
+    public enum RevokeReason {
+        ROTATED,
+        LOGOUT,
+        PASSWORD_RESET,
+        ADMIN_ACTION,
+        REPLAY
+    }
 
     @Id
     @GeneratedValue
@@ -44,6 +56,30 @@ public class RefreshToken {
      */
     @Column(name = "client_type", length = 20)
     private String clientType;
+
+    /**
+     * Every token rotated out of one sign-in shares this, which is what lets a replay or a logout end
+     * the whole session. Null on tokens issued before the column existed.
+     */
+    @Column(name = "family_id")
+    private UUID familyId;
+
+    /** When that sign-in happened. Rotation copies it forward so a session cannot renew itself forever. */
+    @Column(name = "session_started_at")
+    private Instant sessionStartedAt;
+
+    /**
+     * The login's token version when this token was issued. A password reset bumps the login's, which
+     * ends a token that slipped past the reset's bulk revoke: see {@code TokenService.rotateTokens}.
+     * Null on tokens issued before the column existed, or by the previous image during a deploy.
+     */
+    @Column(name = "token_version")
+    private Integer tokenVersion;
+
+    /** Why this token was revoked. Null on tokens revoked before the column existed. */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "revoke_reason", length = 20)
+    private RevokeReason revokeReason;
 
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt = Instant.now();
@@ -123,6 +159,34 @@ public class RefreshToken {
         this.clientType = clientType;
     }
 
+    public UUID getFamilyId() {
+        return familyId;
+    }
+
+    public void setFamilyId(UUID familyId) {
+        this.familyId = familyId;
+    }
+
+    public Instant getSessionStartedAt() {
+        return sessionStartedAt;
+    }
+
+    public void setSessionStartedAt(Instant sessionStartedAt) {
+        this.sessionStartedAt = sessionStartedAt;
+    }
+
+    public Integer getTokenVersion() {
+        return tokenVersion;
+    }
+
+    public void setTokenVersion(Integer tokenVersion) {
+        this.tokenVersion = tokenVersion;
+    }
+
+    public RevokeReason getRevokeReason() {
+        return revokeReason;
+    }
+
     public Instant getCreatedAt() {
         return createdAt;
     }
@@ -147,7 +211,12 @@ public class RefreshToken {
     }
 
     public void revoke() {
+        revoke(RevokeReason.ROTATED);
+    }
+
+    public void revoke(RevokeReason reason) {
         this.revoked = true;
+        this.revokeReason = reason;
         this.updatedAt = Instant.now();
     }
 

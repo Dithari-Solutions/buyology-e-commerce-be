@@ -52,9 +52,23 @@ public interface ProductRepository extends JpaRepository<Product, UUID>, JpaSpec
 
     List<Product> findByStatusNotAndCategoryId(String status, UUID categoryId);
 
-    /** Distinct category ids for the given products — used to enforce promo category exclusions. */
-    @Query("SELECT DISTINCT p.category.id FROM Product p WHERE p.id IN :productIds")
-    List<UUID> findCategoryIdsByProductIds(@Param("productIds") List<UUID> productIds);
+    /**
+     * Each product with its own category and that category's ancestors: {productId, category, parent,
+     * grandparent, great-grandparent}, nulls where the tree ends.
+     *
+     * <p>For a promo restricted to, or excluded from, categories. A product sits on its deepest
+     * category, and a code on "Computers" has to reach a laptop filed under "Computers > Laptops".
+     */
+    @Query("""
+            SELECT p.id, c1.id, c2.id, c3.id, c4.id
+            FROM Product p
+            LEFT JOIN p.category c1
+            LEFT JOIN c1.parent c2
+            LEFT JOIN c2.parent c3
+            LEFT JOIN c3.parent c4
+            WHERE p.id IN :productIds
+            """)
+    List<Object[]> findCategoryLineageByProductIds(@Param("productIds") List<UUID> productIds);
 
     List<Product> findByStatusAndDeletedAtBefore(String status, Instant cutoff);
 

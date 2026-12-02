@@ -16,7 +16,9 @@ public record PartnershipApplication(
     @NotBlank String investment,
     @NotEmpty @Size(min=1, max=1) List<@NotBlank String> partnerships,
     @NotBlank @Size(max=2000) String whyBuyology,
-    @Size(max=0) String websiteAddress,
+    // The honeypot: hidden on the form, so only a bot fills it. Not a validation error, which told the
+    // bot exactly what to fix: PartnershipController answers it like a real submission and drops it.
+    @Size(max=500) String websiteAddress,
     // Which partner site the form came from: absent for business.buyology.online, "IN" for the
     // India site, which has its own questions, rupee ranges and a Reseller partnership.
     @Pattern(regexp="IN", message="Unknown partner market") String market
@@ -35,6 +37,10 @@ public record PartnershipApplication(
     public static final Set<String> PARTNERSHIPS_IN = Set.of("RESELLER", "STOCKIST", "STOCKIST_RETAILER", "STOCKIST_DISTRIBUTOR", "FUTURE_TERRITORY");
 
     private boolean india() { return "IN".equals(market); }
+
+    /** True when the hidden field was filled in, which no person using the form does. */
+    @JsonIgnore
+    public boolean isHoneypotFilled() { return websiteAddress != null && !websiteAddress.isBlank(); }
 
     @JsonIgnore
     @AssertTrue(message="All qualification questions require a Yes or No answer")

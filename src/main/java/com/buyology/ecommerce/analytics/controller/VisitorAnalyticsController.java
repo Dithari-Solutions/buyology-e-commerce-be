@@ -1,5 +1,7 @@
 package com.buyology.ecommerce.analytics.controller;
 
+import com.buyology.ecommerce.infrastructure.web.ClientIpResolver;
+
 import com.buyology.ecommerce.analytics.dto.TrackVisitRequest;
 import com.buyology.ecommerce.analytics.dto.VisitorMetricsResponse;
 import com.buyology.ecommerce.analytics.service.VisitorAnalyticsService;
@@ -18,9 +20,11 @@ import org.springframework.web.bind.annotation.RestController;
 public class VisitorAnalyticsController {
 
     private final VisitorAnalyticsService service;
+    private final ClientIpResolver clientIpResolver;
 
-    public VisitorAnalyticsController(VisitorAnalyticsService service) {
+    public VisitorAnalyticsController(VisitorAnalyticsService service, ClientIpResolver clientIpResolver) {
         this.service = service;
+        this.clientIpResolver = clientIpResolver;
     }
 
     // ── Public: storefront beacon ────────────────────────────────────────────
@@ -40,10 +44,12 @@ public class VisitorAnalyticsController {
     @PostMapping("/api/analytics/visit")
     public ResponseEntity<ApiResponse<Void>> track(@RequestBody TrackVisitRequest request,
                                                    HttpServletRequest http) {
+        // The address the rate limiter counts too. It has already applied the forwarded-header trust
+        // rules, so there is no raw X-Forwarded-For left for the service to second-guess.
         service.record(request,
                 http.getHeader("User-Agent"),
-                http.getHeader("X-Forwarded-For"),
-                http.getRemoteAddr());
+                null,
+                clientIpResolver.resolve(http));
         return ResponseEntity.status(HttpStatus.ACCEPTED)
                 .body(new ApiResponse<>(HttpStatus.ACCEPTED.value(), "Recorded", null));
     }

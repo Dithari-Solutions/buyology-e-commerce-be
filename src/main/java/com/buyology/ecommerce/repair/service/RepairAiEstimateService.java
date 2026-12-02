@@ -9,6 +9,7 @@ import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.StructuredMessageCreateParams;
 import com.anthropic.models.messages.TextBlockParam;
 import com.anthropic.models.messages.ThinkingConfigAdaptive;
+import com.buyology.ecommerce.common.utils.BoundedImageReader;
 import com.buyology.ecommerce.infrastructure.external.ContaboObjectService;
 import com.buyology.ecommerce.repair.domain.RepairRequest;
 import com.buyology.ecommerce.repair.event.RepairSubmittedEvent;
@@ -240,6 +241,8 @@ public class RepairAiEstimateService {
             for (String key : request.getImageKeys().split("\n")) {
                 if (attached >= MAX_IMAGES) break;
                 if (key == null || key.isBlank()) continue;
+                // A row can predate generated file names, so a line here may not be this request's.
+                if (!ContaboObjectService.isKeyUnder(key.trim(), "repairs/")) continue;
                 byte[] raw = contaboObjectService.downloadBytes(key.trim());
                 if (raw == null || raw.length == 0 || raw.length > MAX_IMAGE_BYTES) {
                     continue;
@@ -305,7 +308,7 @@ public class RepairAiEstimateService {
      */
     private static Photo shrink(byte[] original, String key) {
         try {
-            BufferedImage src = ImageIO.read(new ByteArrayInputStream(original));
+            BufferedImage src = BoundedImageReader.readForInspection(new ByteArrayInputStream(original));
             if (src == null) {
                 return new Photo(original, mediaType(key));
             }

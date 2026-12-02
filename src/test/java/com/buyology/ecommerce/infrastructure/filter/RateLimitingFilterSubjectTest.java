@@ -60,6 +60,15 @@ class RateLimitingFilterSubjectTest {
     }
 
     @Test
+    void aSupplierKeepsTheirOwnBucketWithoutTheAdminRole() {
+        // The product form's spec lookups live under /api/admin, and a supplier no longer holds
+        // ROLE_ADMIN. Falling back to the IP would put them in the bucket anonymous callers share.
+        UUID supplierId = authenticate("ROLE_SUPPLIER", "supplier:product:create");
+
+        assertEquals("u:" + supplierId, filter.resolveBucketSubject(RateLimitTier.ADMIN, CLIENT_IP));
+    }
+
+    @Test
     void twoAdminsBehindOneProxyIpGetSeparateBuckets() {
         UUID first = authenticateAdmin();
         String firstSubject = filter.resolveBucketSubject(RateLimitTier.ADMIN, CLIENT_IP);

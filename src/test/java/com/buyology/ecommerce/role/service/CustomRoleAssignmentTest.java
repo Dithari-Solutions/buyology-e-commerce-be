@@ -1,5 +1,6 @@
 package com.buyology.ecommerce.role.service;
 
+import com.buyology.ecommerce.common.audit.AuditService;
 import com.buyology.ecommerce.common.utils.SecurityUtils;
 import com.buyology.ecommerce.role.domain.*;
 import com.buyology.ecommerce.role.dto.AssignRoleToUserRequest;
@@ -25,7 +26,7 @@ class CustomRoleAssignmentTest {
     private final UserRoleRepository assignments = mock(UserRoleRepository.class);
     private final UserRepository users = mock(UserRepository.class);
     private final RoleRepository roles = mock(RoleRepository.class);
-    private final UserRoleService service = new UserRoleService(assignments, users, roles);
+    private final UserRoleService service = new UserRoleService(assignments, users, roles, mock(AuditService.class));
     private Users person;
     private Role role;
     private AssignRoleToUserRequest request;

@@ -8,7 +8,7 @@ import java.util.List;
 
 /**
  * A bucketed revenue report for either the platform or a single supplier.
- * {@code scopeLabel} is a human label ("Buyology" or the supplier business name).
+ * {@code scopeLabel} is a human label ("Dithari" or the supplier business name).
  */
 public record RevenueReportResponse(
         RevenuePeriod period,

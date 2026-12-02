@@ -7,6 +7,7 @@ import com.buyology.ecommerce.b2b.productrequest.domain.B2bProductRequestStatus;
 import com.buyology.ecommerce.b2b.productrequest.dto.B2bProductRequestResponse;
 import com.buyology.ecommerce.b2b.productrequest.repository.B2bProductRequestRepository;
 import com.buyology.ecommerce.common.service.EmailService;
+import com.buyology.ecommerce.common.utils.FileValidationUtils;
 import com.buyology.ecommerce.infrastructure.external.ContaboObjectService;
 import com.buyology.ecommerce.membership.domain.B2bMembership;
 import com.buyology.ecommerce.membership.repository.B2bMembershipRepository;
@@ -73,7 +74,7 @@ public class B2bProductRequestService {
     /**
      * Create a new product request. The caller must hold an ACTIVE B2B membership; quantity
      * must be >= {@link #MIN_QUANTITY}. An optional image is uploaded to Contabo under
-     * {@code b2b-requests/{uuid}/{filename}} (only the key is persisted). The member is emailed
+     * {@code b2b-requests/{uuid}/image.{ext}} (only the key is persisted). The member is emailed
      * a confirmation and procurement is notified — both best-effort.
      */
     @Transactional
@@ -93,12 +94,9 @@ public class B2bProductRequestService {
 
         String imageKey = null;
         if (image != null && !image.isEmpty()) {
-            String filename = image.getOriginalFilename();
-            if (filename == null || filename.isBlank()) {
-                filename = "image";
-            }
-            String key = "b2b-requests/" + UUID.randomUUID() + "/" + filename;
-            imageKey = contaboObjectService.uploadFile(key, image);
+            FileValidationUtils.CustomerImage checked = FileValidationUtils.inspectCustomerImage(image);
+            String key = "b2b-requests/" + UUID.randomUUID() + "/image." + checked.extension();
+            imageKey = contaboObjectService.uploadFile(key, image, checked.contentType());
         }
 
         String memberEmail = resolveMemberEmail(resolvedUserId, credentialId);

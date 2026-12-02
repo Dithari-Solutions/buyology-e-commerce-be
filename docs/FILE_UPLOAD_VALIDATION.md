@@ -25,8 +25,22 @@ All file uploads are processed through `FileValidationUtils` before being saved 
 - **Thumbnails**: Strict **Image Only**.
 - **Media Files**: Allows **Images and Videos** (`mp4`, `mov`, `avi`, `webm`).
 
-### All Other Features (Products, Profile, Reviews, etc.)
+### Customer Photos (Refund, Repair, Sell, Support, Avatars, B2B Product Requests, Order Proofs)
+- Go through `FileValidationUtils.inspectCustomerImage`, which decides the type from the file's own bytes. The client's file name and `Content-Type` are ignored.
+- Accepted: JPEG, PNG, GIF, WebP, BMP, TIFF, HEIC, HEIF and AVIF. The app sends iPhone HEIC, and these forms accept `image/*`. Nothing here can decode HEIC, so it is recognised by its brands and stored as it arrived. SVG and everything else is refused with `400`.
+- 64 MB per file (refunds stay at 5 MB).
+- Stored under a generated name with the type decided here, never the client's.
+
+### All Other Features (Products, Reviews, etc.)
 - Strict **Image Only** policy. Videos and other file formats are rejected.
+
+### Image Size
+- Every decode goes through `BoundedImageReader`. A file declaring more than 256 megapixels is refused from its header, which sits above the largest phone sensors (200 megapixels). WebP stops at 64 megapixels because its decoder cannot subsample.
+- Checks that only need to look at an image keep a subsampled copy of about 4 megapixels, so a small file that expands enormously cannot exhaust the heap.
+
+### Signed Links to Private Files
+- Links to private files carry a response type taken from the key's extension, overriding whatever an old object has stored. They keep opening in a new tab.
+- Anything without a known picture or PDF extension, including SVG and HTML, is signed as a download.
 
 ## 4. Implementation Details
 The errors are caught by the `GlobalExceptionHandler`, which converts the internal `FileValidationException` into a standard `ApiResponse` format:

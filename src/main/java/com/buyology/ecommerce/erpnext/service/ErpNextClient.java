@@ -152,6 +152,95 @@ public class ErpNextClient {
         return out;
     }
 
+    /**
+     * On-hand quantity per {@code item_code} in the given warehouses only ({@code Bin.actual_qty}), for the
+     * distributor catalog, which may only sell stock from the warehouses Dithari set aside for it. An empty
+     * warehouse list means every warehouse, as {@link #stockByItemCode(java.util.Collection)}.
+     */
+    public java.util.Map<String, Double> stockByItemCode(java.util.Collection<String> itemCodes,
+                                                         java.util.Collection<String> warehouses) {
+        if (warehouses == null || warehouses.isEmpty()) {
+            return stockByItemCode(itemCodes);
+        }
+        requireConfigured();
+        java.util.Map<String, Double> out = new java.util.LinkedHashMap<>();
+        if (itemCodes == null || itemCodes.isEmpty()) return out;
+
+        // A URI variable, as in findDocumentName: item codes and warehouse names are free text, and a
+        // "+" or "&" in one must reach ERPNext as itself.
+        String filters = "[[\"item_code\",\"in\"," + jsonList(itemCodes) + "],"
+                + "[\"warehouse\",\"in\"," + jsonList(warehouses) + "]]";
+        URI uri = UriComponentsBuilder
+                .fromUriString(props.getBaseUrl())
+                .path("/api/resource/Bin")
+                .queryParam("filters", "{filters}")
+                .queryParam("fields", "[\"item_code\",\"warehouse\",\"actual_qty\"]")
+                .queryParam("limit_page_length", 0)
+                .encode()
+                .buildAndExpand(filters)
+                .toUri();
+        log.info("[ERPNEXT] GET {} ({} items, {} warehouses)", uri.getPath(), itemCodes.size(), warehouses.size());
+        JsonNode data = exchange("GET", uri, null).path("data");
+        if (data.isArray()) {
+            for (JsonNode bin : data) {
+                String code = text(bin, "item_code");
+                if (code == null) continue;
+                double qty = bin.hasNonNull("actual_qty") ? bin.get("actual_qty").asDouble() : 0d;
+                out.merge(code, qty, Double::sum);
+            }
+        }
+        return out;
+    }
+
+    /** A rate from an ERPNext price list. */
+    public record ItemPrice(Double rate, String currency) {}
+
+    /**
+     * The rate of each {@code item_code} on one ERPNext Price List ({@code Item Price} doctype). When an
+     * item has several rows (per UOM or validity window), the most recently modified one wins. Item codes
+     * without a price on that list are absent from the map.
+     */
+    public java.util.Map<String, ItemPrice> itemPrices(String priceList, java.util.Collection<String> itemCodes) {
+        requireConfigured();
+        java.util.Map<String, ItemPrice> out = new java.util.LinkedHashMap<>();
+        if (priceList == null || priceList.isBlank() || itemCodes == null || itemCodes.isEmpty()) return out;
+
+        String filters = "[[\"price_list\",\"=\"," + quote(priceList) + "],"
+                + "[\"item_code\",\"in\"," + jsonList(itemCodes) + "]]";
+        URI uri = UriComponentsBuilder
+                .fromUriString(props.getBaseUrl())
+                .path("/api/resource/Item Price")
+                .queryParam("filters", "{filters}")
+                .queryParam("fields", "[\"item_code\",\"price_list_rate\",\"currency\"]")
+                .queryParam("order_by", "modified desc")
+                .queryParam("limit_page_length", 0)
+                .encode()
+                .buildAndExpand(filters)
+                .toUri();
+        log.info("[ERPNEXT] GET {} ({} items)", uri.getPath(), itemCodes.size());
+        JsonNode data = exchange("GET", uri, null).path("data");
+        if (data.isArray()) {
+            for (JsonNode row : data) {
+                String code = text(row, "item_code");
+                if (code == null || out.containsKey(code)) continue;
+                Double rate = row.hasNonNull("price_list_rate") ? row.get("price_list_rate").asDouble() : null;
+                out.put(code, new ItemPrice(rate, text(row, "currency")));
+            }
+        }
+        return out;
+    }
+
+    private static String jsonList(java.util.Collection<String> values) {
+        StringBuilder list = new StringBuilder("[");
+        boolean first = true;
+        for (String value : values) {
+            if (!first) list.append(",");
+            list.append(quote(value));
+            first = false;
+        }
+        return list.append("]").toString();
+    }
+
     /** Confirm credentials + base URL are usable by fetching a single Item. */
     public boolean verify() {
         listProducts(1);
@@ -183,16 +272,20 @@ public class ErpNextClient {
      */
     public String findDocumentName(String doctype, String filtersJson) {
         requireConfigured();
+        // The filter is a URI variable because it can hold a customer's email or name, so only the
+        // path is logged, here and in the exception from exchange(). Encoded as a variable, a "+" in
+        // an address also survives; as a plain query value it reached ERPNext as a space and the
+        // lookup by email missed.
         URI uri = UriComponentsBuilder
                 .fromUriString(props.getBaseUrl())
                 .path("/api/resource/" + doctype)
-                .queryParam("filters", filtersJson)
+                .queryParam("filters", "{filters}")
                 .queryParam("fields", "[\"name\"]")
                 .queryParam("limit_page_length", 1)
-                .build()
                 .encode()
+                .buildAndExpand(filtersJson)
                 .toUri();
-        log.info("[ERPNEXT] GET {}", uri);
+        log.info("[ERPNEXT] GET {}", uri.getPath());
         JsonNode data = exchange("GET", uri, null).path("data");
         if (data.isArray() && !data.isEmpty()) {
             JsonNode name = data.get(0).get("name");
@@ -256,7 +349,7 @@ public class ErpNextClient {
         } catch (ErpNextException e) {
             throw e;
         } catch (Exception e) {
-            throw new ErpNextException("ERPNext call failed (" + uri + "): " + e.getMessage(), e);
+            throw new ErpNextException("ERPNext call failed (" + uri.getPath() + "): " + e.getMessage(), e);
         }
     }
 

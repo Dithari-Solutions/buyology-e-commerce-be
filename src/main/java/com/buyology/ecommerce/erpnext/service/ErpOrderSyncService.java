@@ -60,6 +60,15 @@ public class ErpOrderSyncService {
     private final ObjectMapper objectMapper;
     private final TransactionTemplate txTemplate;
 
+    /**
+     * Whether retail lines sold from a distributor store's OWN units (V84) go to ERPNext too. Off by default:
+     * those units left Dithari's ERPNext stock when the distributor's own order was delivered (its Sales
+     * Order), so pushing their retail sale again would take them off Dithari's warehouses a second time, and
+     * the next ERPNext import would then lower the stock of Dithari's own stores.
+     */
+    @org.springframework.beans.factory.annotation.Value("${distributor.store.erp-sync-retail-sales:false}")
+    private boolean syncDistributorStoreSales;
+
     public ErpOrderSyncService(ErpNextProperties props,
                                ErpNextClient client,
                                OrderRepository orderRepo,
@@ -109,6 +118,11 @@ public class ErpOrderSyncService {
             Snapshot snap = txTemplate.execute(status -> loadSnapshot(orderId));
             if (snap == null) {
                 return "Order not found";
+            }
+            if (snap.lines.isEmpty() && snap.distributorStoreLines > 0) {
+                // Every line was the distributor's own stock: nothing of Dithari's to record.
+                log.info("[ERPNEXT] order {} sold only a distributor store's own units; not sent", orderId);
+                return "Skipped: sold from a distributor store's own stock";
             }
             if (snap.erpSalesInvoice != null && !snap.erpSalesInvoice.isBlank()) {
                 return "Already synced (invoice " + snap.erpSalesInvoice + ")";
@@ -339,7 +353,7 @@ public class ErpOrderSyncService {
         body.put("posting_date", date);
         body.put("due_date", date); // already paid at checkout
         body.put("po_no", snap.orderId.toString());
-        body.put("remarks", "Buyology order " + snap.orderId
+        body.put("remarks", "Dithari order " + snap.orderId
                 + (salesOrder == null ? "" : " (Sales Order " + salesOrder + ")"));
         applyCommon(body, snap, null);
         return documentName(client.createDocument("Sales Invoice", body));
@@ -429,6 +443,10 @@ public class ErpOrderSyncService {
         snap.customerName = buildCustomerName(order, snap.email);
 
         for (OrderItem item : orderItemRepo.findAllByOrderId(orderId)) {
+            if (item.isStoreStockTaken() && !syncDistributorStoreSales) {
+                snap.distributorStoreLines++;
+                continue;
+            }
             String sku = item.getVariantSku() != null && !item.getVariantSku().isBlank()
                     ? item.getVariantSku()
                     : item.getProductSku();
@@ -444,7 +462,7 @@ public class ErpOrderSyncService {
             snap.lines.add(line);
         }
 
-        if (snap.lines.isEmpty()) {
+        if (snap.lines.isEmpty() && snap.distributorStoreLines == 0) {
             throw new ErpNextException("Order has no items — nothing to push to ERPNext.");
         }
         return snap;
@@ -460,7 +478,7 @@ public class ErpOrderSyncService {
         String full = ((first == null ? "" : first) + " " + (last == null ? "" : last)).trim();
         if (!full.isBlank()) return trim(full, 140);
         if (email != null && !email.isBlank()) return trim(email, 140);
-        return "Buyology Customer " + order.getId();
+        return "Dithari Customer " + order.getId();
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────
@@ -493,6 +511,8 @@ public class ErpOrderSyncService {
         String erpSalesOrder;
         String erpSalesInvoice;
         final List<Line> lines = new ArrayList<>();
+        /** Lines left out because they sold a distributor store's own units. */
+        int distributorStoreLines;
     }
 
     private static class Line {

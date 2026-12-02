@@ -1,5 +1,8 @@
 package com.buyology.ecommerce.role.service;
 
+import com.buyology.ecommerce.common.audit.AuditActions;
+import com.buyology.ecommerce.common.audit.AuditDetails;
+import com.buyology.ecommerce.common.audit.AuditService;
 import com.buyology.ecommerce.common.response.ApiResponse;
 import com.buyology.ecommerce.role.domain.Permission;
 import com.buyology.ecommerce.role.domain.UserPermission;
@@ -24,14 +27,17 @@ public class UserPermissionService {
     private final UserPermissionRepository userPermissionRepository;
     private final UserRepository userRepository;
     private final PermissionRepository permissionRepository;
+    private final AuditService auditService;
 
     public UserPermissionService(
             UserPermissionRepository userPermissionRepository,
             UserRepository userRepository,
-            PermissionRepository permissionRepository) {
+            PermissionRepository permissionRepository,
+            AuditService auditService) {
         this.userPermissionRepository = userPermissionRepository;
         this.userRepository = userRepository;
         this.permissionRepository = permissionRepository;
+        this.auditService = auditService;
     }
 
     public ResponseEntity<ApiResponse<List<UserPermissionResponse>>> getUserPermissions(UUID userId) {
@@ -74,6 +80,9 @@ public class UserPermissionService {
         }
 
         UserPermission saved = userPermissionRepository.save(userPermission);
+        auditService.logSuccess(AuditActions.ADMIN_PERMISSION_CHANGE, AuditActions.USERS, user.getId().toString(),
+                AuditDetails.of(AuditDetails.PERMISSION, permission.getCode(),
+                        AuditDetails.TO, request.getEffect() == null ? null : request.getEffect().name()));
         return ApiResponse.created(UserPermissionResponse.from(saved), "Permission assigned to user successfully");
     }
 
@@ -89,7 +98,13 @@ public class UserPermissionService {
             return ApiResponse.failure(HttpStatus.NOT_FOUND, "Permission is not assigned to this user");
         }
 
+        // Read before the delete: removing a DENY gives access back, so which one it was matters.
+        String code = permissionRepository.findById(permissionId).map(Permission::getCode).orElse(permissionId.toString());
+        String effect = userPermissionRepository.findById(new UserPermissionId(userId, permissionId))
+                .map(UserPermission::getEffect).map(Enum::name).orElse(null);
         userPermissionRepository.deleteByIdUserIdAndIdPermissionId(userId, permissionId);
+        auditService.logSuccess(AuditActions.ADMIN_PERMISSION_CHANGE, AuditActions.USERS, userId.toString(),
+                AuditDetails.of(AuditDetails.PERMISSION, code, AuditDetails.FROM, effect));
         return ApiResponse.success(null, "Permission removed from user successfully");
     }
 }

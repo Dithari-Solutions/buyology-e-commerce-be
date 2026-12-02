@@ -2,6 +2,7 @@ package com.buyology.ecommerce.refund.service;
 
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
 import com.buyology.ecommerce.common.service.EmailService;
+import com.buyology.ecommerce.common.utils.FileValidationUtils;
 import com.buyology.ecommerce.common.utils.SecurityUtils;
 import com.buyology.ecommerce.currency.service.CurrencyExchangeService;
 import com.buyology.ecommerce.infrastructure.external.ContaboObjectService;
@@ -73,6 +74,7 @@ public class RefundRequestService {
 
     private final com.buyology.ecommerce.notification.service.PushNotificationService pushService;
     private final com.buyology.ecommerce.role.repository.UserRoleRepository userRoleRepository;
+    private final com.buyology.ecommerce.store.service.StockReservationService stockReservationService;
 
     public RefundRequestService(RefundRequestRepository repository,
                                 RefundSettingService settingService,
@@ -87,9 +89,11 @@ public class RefundRequestService {
                                 PaymobProperties paymobProperties,
                                 PaymentService paymentService,
                                 com.buyology.ecommerce.notification.service.PushNotificationService pushService,
-                                com.buyology.ecommerce.role.repository.UserRoleRepository userRoleRepository) {
+                                com.buyology.ecommerce.role.repository.UserRoleRepository userRoleRepository,
+                                com.buyology.ecommerce.store.service.StockReservationService stockReservationService) {
         this.pushService = pushService;
         this.userRoleRepository = userRoleRepository;
+        this.stockReservationService = stockReservationService;
         this.repository = repository;
         this.settingService = settingService;
         this.orderRepository = orderRepository;
@@ -118,6 +122,7 @@ public class RefundRequestService {
         if (images.size() > MAX_IMAGES) {
             throw new IllegalArgumentException("No more than " + MAX_IMAGES + " images are allowed");
         }
+        List<FileValidationUtils.CustomerImage> checked = new ArrayList<>(images.size());
         for (MultipartFile f : images) {
             if (f.isEmpty()) {
                 throw new IllegalArgumentException("Empty image upload");
@@ -125,10 +130,7 @@ public class RefundRequestService {
             if (f.getSize() > MAX_IMAGE_BYTES) {
                 throw new IllegalArgumentException("Each image must be ≤ 5 MB");
             }
-            String type = f.getContentType();
-            if (type == null || !type.startsWith("image/")) {
-                throw new IllegalArgumentException("Only image uploads are allowed");
-            }
+            checked.add(FileValidationUtils.inspectCustomerImage(f));
         }
 
         RefundSetting setting = settingService.getOrCreate();
@@ -172,10 +174,9 @@ public class RefundRequestService {
         req = repository.save(req);
 
         List<String> keys = new ArrayList<>();
-        for (MultipartFile f : images) {
-            String safeName = sanitizeFilename(f.getOriginalFilename());
-            String key = "refunds/" + req.getId() + "/" + UUID.randomUUID() + "_" + safeName;
-            keys.add(objectService.uploadFile(key, f));
+        for (int i = 0; i < images.size(); i++) {
+            String key = "refunds/" + req.getId() + "/" + UUID.randomUUID() + "." + checked.get(i).extension();
+            keys.add(objectService.uploadFile(key, images.get(i), checked.get(i).contentType()));
         }
         req.setImageKeys(keys);
         req = repository.save(req);
@@ -411,6 +412,11 @@ public class RefundRequestService {
         req.setReviewedBy(adminId);
         req = repository.save(req);
         Order order = orderRepository.findById(req.getOrderId()).orElse(null);
+        // The goods are back. Units that came out of a distributor store's own count go back into it, in this
+        // transaction and once per order; a Dithari order is left exactly as before (nothing restocked).
+        if (order != null && stockReservationService.returnToStoreStock(order)) {
+            orderRepository.save(order);
+        }
         notifyProductReceived(req, order);
         return toResponse(req);
     }
@@ -534,12 +540,6 @@ public class RefundRequestService {
                 r.getAdminNote(), r.getRejectionReason(),
                 r.getCreatedAt(), r.getApprovedAt(), r.getReceivedAt(), r.getPaidAt()
         );
-    }
-
-    private String sanitizeFilename(String original) {
-        if (original == null || original.isBlank()) return "image";
-        String cleaned = original.replaceAll("[^a-zA-Z0-9._-]", "_");
-        return cleaned.length() > 80 ? cleaned.substring(cleaned.length() - 80) : cleaned;
     }
 
     private String truncate(String s, int max) {

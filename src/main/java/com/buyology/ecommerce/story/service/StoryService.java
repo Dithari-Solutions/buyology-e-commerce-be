@@ -19,7 +19,9 @@ import java.util.Comparator;
 import com.buyology.ecommerce.story.dto.StorySummaryResponse;
 import com.buyology.ecommerce.story.repository.StoryRepository;
 import com.buyology.ecommerce.story.dto.StoryTranslationRequest;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import com.buyology.ecommerce.story.domain.StoryNotFoundException;
 import com.buyology.ecommerce.story.dto.StoryLikeResponse;
 import com.buyology.ecommerce.story.dto.StoryViewResponse;
@@ -55,19 +57,23 @@ public class StoryService {
     private final StoryLikeRepository storyLikeRepository;
     private final StoryEngagementWriter engagementWriter;
     private final ContaboObjectService contaboObjectService;
+    private final TransactionTemplate readOnlyTx;
 
     public StoryService(StoryRepository storyRepository,
                         com.buyology.ecommerce.story.repository.StoryMediaRepository storyMediaRepository,
                         StoryViewRepository storyViewRepository,
                         StoryLikeRepository storyLikeRepository,
                         StoryEngagementWriter engagementWriter,
-                        ContaboObjectService contaboObjectService) {
+                        ContaboObjectService contaboObjectService,
+                        PlatformTransactionManager transactionManager) {
         this.storyRepository = storyRepository;
         this.storyMediaRepository = storyMediaRepository;
         this.storyViewRepository = storyViewRepository;
         this.storyLikeRepository = storyLikeRepository;
         this.engagementWriter = engagementWriter;
         this.contaboObjectService = contaboObjectService;
+        this.readOnlyTx = new TransactionTemplate(transactionManager);
+        this.readOnlyTx.setReadOnly(true);
     }
 
     @Transactional
@@ -274,22 +280,15 @@ public class StoryService {
         return "IMAGE";
     }
 
-    @Transactional(readOnly = true)
+    /**
+     * Deliberately not {@code @Transactional}. A read-only transaction takes a pooled connection the
+     * moment it begins, so every reader queued behind a slow load sat on one while doing nothing. The
+     * load opens its own transaction instead, on the one thread that runs it. It cannot simply go without
+     * one: its lazy reads would then depend on open-in-view, which SPRING_JPA_OPEN_IN_VIEW can turn off.
+     */
     public ResponseEntity<ApiResponse<List<StorySummaryResponse>>> getPublicStories(Language language, UUID currentUserId) {
-        List<StorySummaryResponse> publicStories = publicFeedCache.get(language, () -> {
-            List<Story> stories = storyRepository.findByStatusOrderByDisplayOrderAscCreatedAtDesc(StoryStatus.ACTIVE);
-            List<UUID> ids = stories.stream().map(Story::getId).toList();
-            if (ids.isEmpty()) return List.of();
-            java.util.Map<UUID, Long> views = storyViewRepository.countsForStories(ids).stream().collect(
-                    java.util.stream.Collectors.toMap(com.buyology.ecommerce.story.repository.StoryEngagementCount::getStoryId,
-                            com.buyology.ecommerce.story.repository.StoryEngagementCount::getTotal));
-            java.util.Map<UUID, Long> likes = storyLikeRepository.countsForStories(ids).stream().collect(
-                    java.util.stream.Collectors.toMap(com.buyology.ecommerce.story.repository.StoryEngagementCount::getStoryId,
-                            com.buyology.ecommerce.story.repository.StoryEngagementCount::getTotal));
-            return stories.stream().map(story -> toSummaryResponse(story, language,
-                    views.getOrDefault(story.getId(), 0L), likes.getOrDefault(story.getId(), 0L), false))
-                    .filter(java.util.Objects::nonNull).toList();
-        });
+        List<StorySummaryResponse> publicStories = publicFeedCache.get(language,
+                () -> readOnlyTx.execute(status -> loadPublicStories(language)));
         List<StorySummaryResponse> responses = publicStories;
         if (currentUserId != null && !publicStories.isEmpty()) {
             java.util.Set<UUID> likedIds = new java.util.HashSet<>(storyLikeRepository.likedStoryIds(
@@ -301,6 +300,21 @@ public class StoryService {
         var result = ApiResponse.success(responses, responses.isEmpty() ? "No stories found." : "Stories fetched successfully");
         return ResponseEntity.ok().header("Cache-Control", currentUserId == null ? "public, max-age=30" : "private, no-store")
                 .header("Vary", "Authorization").body(result.getBody());
+    }
+
+    private List<StorySummaryResponse> loadPublicStories(Language language) {
+        List<Story> stories = storyRepository.findByStatusOrderByDisplayOrderAscCreatedAtDesc(StoryStatus.ACTIVE);
+        List<UUID> ids = stories.stream().map(Story::getId).toList();
+        if (ids.isEmpty()) return List.of();
+        java.util.Map<UUID, Long> views = storyViewRepository.countsForStories(ids).stream().collect(
+                java.util.stream.Collectors.toMap(com.buyology.ecommerce.story.repository.StoryEngagementCount::getStoryId,
+                        com.buyology.ecommerce.story.repository.StoryEngagementCount::getTotal));
+        java.util.Map<UUID, Long> likes = storyLikeRepository.countsForStories(ids).stream().collect(
+                java.util.stream.Collectors.toMap(com.buyology.ecommerce.story.repository.StoryEngagementCount::getStoryId,
+                        com.buyology.ecommerce.story.repository.StoryEngagementCount::getTotal));
+        return stories.stream().map(story -> toSummaryResponse(story, language,
+                views.getOrDefault(story.getId(), 0L), likes.getOrDefault(story.getId(), 0L), false))
+                .filter(java.util.Objects::nonNull).toList();
     }
 
     @Transactional(readOnly = true)

@@ -191,6 +191,33 @@ public final class PermissionConstants {
     // Delete a per-store courier profile.
     public static final String COURIER_PROFILE_DELETE = "courier:profile:delete";
 
+    // ── Distributors ──────────────────────────────────────────────────────────────
+    // View distributor companies, their teams, orders, invoices, payments, catalog and packages.
+    public static final String DISTRIBUTOR_VIEW = "distributor:view";
+
+    // Create and edit distributor companies (credit limit, terms, store, suspension) and their teams.
+    public static final String DISTRIBUTOR_MANAGE = "distributor:manage";
+
+    // Move distributor orders through processing, shipping, delivery (which adds their stock to the
+    // region store) and cancellation, and re-push them to ERPNext.
+    public static final String DISTRIBUTOR_ORDERS = "distributor:orders";
+
+    // Review distributor bank transfers (approve with the amount received, or reject) and see invoices
+    // and card payments. Approving records money on invoices and releases orders.
+    public static final String DISTRIBUTOR_PAYMENTS = "distributor:payments";
+
+    // Control the ERPNext catalog mirror (price overrides, hidden items, minimum quantities, sync now)
+    // and build the packages offered to distributors.
+    public static final String DISTRIBUTOR_CATALOG = "distributor:catalog";
+
+    // Run the distributor programme: assign and reassign leads, review sell-out reports, set quarterly targets,
+    // pre-approve marketing fund requests, record agreements and review compliance documents. Paying money out
+    // (settling a rebate, approving an MDF claim) still needs distributor:payments.
+    public static final String DISTRIBUTOR_PROGRAMME = "distributor:programme";
+
+    // Answer distributor support tickets: reply, assign and resolve.
+    public static final String DISTRIBUTOR_SUPPORT = "distributor:support";
+
     // ── Integrations ──────────────────────────────────────────────────────────────
     // View the ERPNext integration status and browse items pulled live from ERPNext.
     public static final String ERP_READ = "erp:read";

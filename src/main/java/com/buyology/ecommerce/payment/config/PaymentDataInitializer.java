@@ -12,6 +12,11 @@ import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+
 /**
  * Seeds the payment_providers and payment_method_configs tables on startup
  * if they do not already exist. Safe to run on every restart — idempotent.
@@ -48,10 +53,10 @@ public class PaymentDataInitializer implements ApplicationRunner {
                 });
 
         String apiKey = props.getApiKey();
-        // Log prefix/suffix to diagnose key truncation or wrong value — never logs the full key
+        // Length and a fingerprint diagnose a truncated or wrong value, and let a key found elsewhere
+        // be compared with this one, without any character of the key reaching the log.
         if (apiKey != null && apiKey.length() > 10) {
-            log.info("Paymob API key loaded: starts='{}' ends='{}' length={}",
-                    apiKey.substring(0, 6), apiKey.substring(apiKey.length() - 4), apiKey.length());
+            log.info("Paymob API key loaded: sha256 starts {} length={}", fingerprint(apiKey), apiKey.length());
         } else {
             log.warn("Paymob API key is missing or too short — check PAYMOB_API_KEY env var");
         }
@@ -75,6 +80,16 @@ public class PaymentDataInitializer implements ApplicationRunner {
         upsertMethod(provider, PaymentMethodType.TAMARA,
                 props.getTamara().getIntegrationId(),
                 null);
+    }
+
+    /** The first 12 hex characters of the key's SHA-256: {@code printf %s "$KEY" | shasum -a 256}. */
+    private static String fingerprint(String key) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(key.getBytes(StandardCharsets.UTF_8))).substring(0, 12);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is required of every JVM", e);
+        }
     }
 
     private void upsertMethod(PaymentProvider provider,

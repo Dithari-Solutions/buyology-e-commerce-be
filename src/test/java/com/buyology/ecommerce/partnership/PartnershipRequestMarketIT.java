@@ -38,9 +38,9 @@ class PartnershipRequestMarketIT {
     @Test
     void eachPartnerSiteListsOnlyItsOwnRequests() {
         UUID main = UUID.randomUUID(), india = UUID.randomUUID();
-        assertEquals(1, repository.insertOnce(main, "{}", null));
-        assertEquals(1, repository.insertOnce(india, "{}", "IN"));
-        assertEquals(0, repository.insertOnce(india, "{}", "IN"), "a retried submission is stored once");
+        assertEquals(1, repository.insertOnce(main, "{}", null, null));
+        assertEquals(1, repository.insertOnce(india, "{}", "IN", "hash-in"));
+        assertEquals(0, repository.insertOnce(india, "{}", "IN", "hash-in"), "a retried submission is stored once");
 
         var page = PageRequest.of(0, 25);
         assertEquals(2, repository.findAllByOrderByCreatedAtDesc(page).getTotalElements());
@@ -51,5 +51,33 @@ class PartnershipRequestMarketIT {
         var mainOnly = repository.findAllByMarketIsNullOrderByCreatedAtDesc(page);
         assertEquals(1, mainOnly.getTotalElements());
         assertEquals(main, mainOnly.getContent().get(0).getId());
+    }
+
+    @Test
+    void aSentConfirmationIsFoundByItsAddressAndASkippedOneCanBeStored() {
+        UUID first = UUID.randomUUID(), second = UUID.randomUUID();
+        repository.insertOnce(first, "{}", null, "same-address");
+        repository.insertOnce(second, "{}", null, "same-address");
+        assertFalse(repository.existsByContactEmailHashAndEmailSentAtAfter("same-address", java.time.Instant.now().minusSeconds(86_400)));
+
+        var sent = repository.findById(first).orElseThrow();
+        sent.setEmailStatus("SENT");
+        sent.setEmailSentAt(java.time.Instant.now());
+        repository.saveAndFlush(sent);
+        var skipped = repository.findById(second).orElseThrow();
+        skipped.setEmailStatus("SKIPPED");
+        repository.saveAndFlush(skipped);
+
+        assertTrue(repository.existsByContactEmailHashAndEmailSentAtAfter("same-address", java.time.Instant.now().minusSeconds(86_400)));
+        assertFalse(repository.existsByContactEmailHashAndEmailSentAtAfter("other-address", java.time.Instant.now().minusSeconds(86_400)));
+    }
+
+    @Test
+    void retentionDeletesOnlyRowsOlderThanTheCutoff() {
+        UUID kept = UUID.randomUUID();
+        repository.insertOnce(kept, "{}", null, null);
+        assertEquals(0, repository.deleteCreatedBefore(java.time.Instant.now().minusSeconds(3_600)));
+        assertEquals(1, repository.deleteCreatedBefore(java.time.Instant.now().plusSeconds(60)));
+        assertTrue(repository.findById(kept).isEmpty());
     }
 }

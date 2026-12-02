@@ -509,4 +509,58 @@ public interface StoreProductRepository extends JpaRepository<StoreProduct, UUID
             ORDER BY MIN(sp.discountEndsAt) ASC, sp.product.id ASC
             """)
     List<Object[]> findB2cFlashSaleProductIds(@Param("now") java.time.Instant now, Pageable pageable);
+
+    // ── The store's own stock (V84) ─────────────────────────────────────────────────────────────
+    //
+    // A distributor's region-store listing keeps its own on-hand count (StoreProduct.stockOnHand); every
+    // other listing has NULL there and uses the product-wide counts. These are the only writers of the
+    // column (the entity maps it updatable = false), and they are statements for the reason the product
+    // stock statements are: the >= :qty predicate is evaluated under the row lock, so two orders racing for
+    // the last unit cannot both pass, and a take composes with a give in one transaction. Native SQL, so the
+    // value read is the row's, never a loaded entity's.
+
+    /** The listing's own count right now; empty when it keeps none (or does not exist). */
+    @Query(value = "SELECT sp.stock_on_hand FROM store_products sp WHERE sp.store_id = :storeId AND sp.product_id = :productId",
+           nativeQuery = true)
+    Optional<Integer> findStockOnHand(@Param("storeId") UUID storeId, @Param("productId") UUID productId);
+
+    /** {@code [store_id, product_id, stock_on_hand]} for the listings of these products that keep their own count. */
+    @Query(value = "SELECT sp.store_id, sp.product_id, sp.stock_on_hand FROM store_products sp "
+            + "WHERE sp.product_id IN (:productIds) AND sp.stock_on_hand IS NOT NULL", nativeQuery = true)
+    List<Object[]> findOwnStockByProductIds(@Param("productIds") java.util.Collection<UUID> productIds);
+
+    /** {@code [id, stock_on_hand]} of these listings, read from the rows. */
+    @Query(value = "SELECT sp.id, sp.stock_on_hand FROM store_products sp WHERE sp.id IN (:ids)", nativeQuery = true)
+    List<Object[]> findStockOnHandByIds(@Param("ids") java.util.Collection<UUID> ids);
+
+    /**
+     * Takes {@code qty} units off the listing's own count, only if that many are there.
+     *
+     * @return 1 when taken; 0 when there are not enough, or the listing keeps no own count
+     */
+    @org.springframework.data.jpa.repository.Modifying
+    @Query(value = "UPDATE store_products SET stock_on_hand = stock_on_hand - :qty "
+            + "WHERE store_id = :storeId AND product_id = :productId "
+            + "AND stock_on_hand IS NOT NULL AND stock_on_hand >= :qty", nativeQuery = true)
+    int takeStoreStock(@Param("storeId") UUID storeId, @Param("productId") UUID productId, @Param("qty") int qty);
+
+    /**
+     * Gives units back to the listing's own count: the exact mirror of {@link #takeStoreStock} (same row, same
+     * "keeps its own count" predicate), with no upper guard since returning units cannot oversell.
+     *
+     * @return 1 when given back; 0 when the listing no longer exists or keeps no own count
+     */
+    @org.springframework.data.jpa.repository.Modifying
+    @Query(value = "UPDATE store_products SET stock_on_hand = stock_on_hand + :qty "
+            + "WHERE store_id = :storeId AND product_id = :productId AND stock_on_hand IS NOT NULL", nativeQuery = true)
+    int returnStoreStock(@Param("storeId") UUID storeId, @Param("productId") UUID productId, @Param("qty") int qty);
+
+    /**
+     * Adds delivered units to a listing, turning its own count on when it had none. Only the distributor stock
+     * push calls this: it is what makes a listing a distributor's.
+     */
+    @org.springframework.data.jpa.repository.Modifying
+    @Query(value = "UPDATE store_products SET stock_on_hand = COALESCE(stock_on_hand, 0) + :qty WHERE id = :id",
+           nativeQuery = true)
+    int receiveStoreStock(@Param("id") UUID storeProductId, @Param("qty") int qty);
 }

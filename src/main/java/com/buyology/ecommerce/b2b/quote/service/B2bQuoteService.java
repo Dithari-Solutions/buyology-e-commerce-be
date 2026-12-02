@@ -710,6 +710,9 @@ public class B2bQuoteService {
         if (quote.getOrderId() != null) {
             orderRepo.findById(quote.getOrderId()).ifPresent(o -> {
                 o.setStatus(OrderStatus.PAID);
+                // Stamped here because this does not pass through OrderService.transitionTo, and
+                // paidAt is what isMoneyCollected() and the supplier payout read.
+                o.setPaidAt(Instant.now());
                 orderRepo.save(o);
             });
         }

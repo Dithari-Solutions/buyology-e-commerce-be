@@ -15,6 +15,9 @@ import jakarta.persistence.*;
 )
 public class EmailOtp {
 
+    /** Wrong guesses one code survives. */
+    public static final int MAX_ATTEMPTS = 5;
+
     public enum OtpType {
         SIGNUP,
         PASSWORD_RESET
@@ -64,6 +67,14 @@ public class EmailOtp {
     @Column(name = "attempts", nullable = false)
     private Integer attempts = 0;
 
+    /**
+     * Hash of the HttpOnly cookie handed to the client that started this signup, so the code only
+     * finishes the signup that client began. Null on rows written before the column existed, and on
+     * password resets.
+     */
+    @Column(name = "client_nonce_hash", length = 64)
+    private String clientNonceHash;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -83,7 +94,7 @@ public class EmailOtp {
     }
 
     public boolean isMaxAttemptsReached() {
-        return attempts >= 5;
+        return attempts >= MAX_ATTEMPTS;
     }
 
     // ── Getters & Setters ─────────────────────────────────────────────────────
@@ -119,6 +130,9 @@ public class EmailOtp {
 
     public Integer getAttempts() { return attempts; }
     public void setAttempts(Integer attempts) { this.attempts = attempts; }
+
+    public String getClientNonceHash() { return clientNonceHash; }
+    public void setClientNonceHash(String clientNonceHash) { this.clientNonceHash = clientNonceHash; }
 
     public Instant getCreatedAt() { return createdAt; }
 }

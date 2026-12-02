@@ -97,8 +97,7 @@ public final class CartLinePricing {
          *
          * <p>Null is NOT a price of zero and not a price change: a listing that has been switched off
          * is an availability problem, and this class deliberately does not turn it into a 409 about
-         * money. Such a line is refused downstream instead — the checkout's stock guards resolve the
-         * listing again and cannot find it.
+         * money. Such a line is refused by the checkout instead, with a message about availability.
          */
         public Priced priceFor(CartItem line, Instant now) {
             StoreProduct listing = listingFor(line);
@@ -131,6 +130,19 @@ public final class CartLinePricing {
             byKey.put(new ListingKey(sp.getStore().getId(), sp.getProduct().getId()), sp);
         }
         return new Basket(byKey);
+    }
+
+    /**
+     * What these lines add up to.
+     *
+     * <p>The only figure an order's subtotal may come from. {@code carts.total_price} is a cached copy
+     * of this sum: it can be wrong, and a figure that is about money must be derived from the rows the
+     * order is built from rather than from a copy that sits beside them.
+     */
+    public static BigDecimal subtotalOf(List<CartItem> lines) {
+        return lines.stream()
+                .map(CartItem::getTotalPrice)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
     }
 
     /** Prices a line off its live store listing — the one pricing call every basket path makes. */

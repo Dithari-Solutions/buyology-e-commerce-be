@@ -156,6 +156,31 @@ public class ErpProductImportService {
         return results;
     }
 
+    /**
+     * Imports one item from data already in hand, without calling ERPNext again: the distributor stock
+     * push, which creates the Product for a delivered item from the catalog mirror. Joins the caller's
+     * transaction, so the product, its store listing and the delivery commit together or not at all, and
+     * an error is thrown rather than reported, so the delivery fails visibly instead of half-applying.
+     *
+     * @param stock the units to record on a product this creates; an existing product is left as it is
+     */
+    public ErpImportResult importItem(ErpProduct item, double stock) {
+        String code = codeOf(item);
+        if (code == null) {
+            throw new IllegalArgumentException("ERP item has no item_code");
+        }
+        Product existing = productRepository.findBySku(code).orElse(null);
+        if (existing != null) {
+            return ErpImportResult.skipped(code, "Already imported as " + existing.getId());
+        }
+        ErpImportResult result = txTemplate.execute(status -> importOne(item, stock));
+        if (result == null || "FAILED".equals(result.outcome())) {
+            throw new IllegalStateException("Could not create the product for " + code
+                    + (result == null ? "" : ": " + result.message()));
+        }
+        return result;
+    }
+
     /** Create or update one product from an ERP item. Runs inside a transaction. */
     private ErpImportResult importOne(ErpProduct item, double stock) {
         String sku = codeOf(item);

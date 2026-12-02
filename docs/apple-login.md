@@ -12,16 +12,20 @@ The website uses Apple's popup SDK and a Services ID. The iOS app uses Expo's na
 
 ## Backend runtime configuration (both nodes)
 
+In the backend's settings file on both web servers, `/opt/buyology-ecommerce-be/secrets/backend.env`
+([ops/server-env.md](ops/server-env.md)), identical on both, then re-run the backend deploy:
+
 ```
-APPLE_TEAM_ID=<Apple team ID>
-APPLE_CLIENT_ID=com.buyology.ecommerce.login
-APPLE_IOS_CLIENT_ID=com.buyology.buyology
-APPLE_KEY_ID=<Sign in with Apple key ID>
-APPLE_PRIVATE_KEY=<complete .p8 PEM contents>
-APPLE_REDIRECT_URI=https://buyology.online
+APPLE_TEAM_ID='<Apple team ID>'
+APPLE_CLIENT_ID='com.buyology.ecommerce.login'
+APPLE_IOS_CLIENT_ID='com.buyology.buyology'
+APPLE_KEY_ID='<Sign in with Apple key ID>'
+APPLE_PRIVATE_KEY='<the .p8 PEM on one line, its lines joined by a literal \n>'
+APPLE_REDIRECT_URI='https://buyology.online'
 ```
 
-The private key supports actual PEM newlines or literal `\n` separators. Compose forwards the new iOS client ID. Redis must be shared across nodes, with GETDEL support (Redis 6.2+); authentication fails closed if challenges cannot be consumed. Server clock must be accurate. Outbound HTTPS to `appleid.apple.com` must work.
+The app accepts real PEM line breaks or literal `\n` separators, but the settings file holds one line
+per key, so the key goes in with `\n` (the command is in ops/server-env.md). Compose forwards the new iOS client ID. Redis must be shared across nodes, with GETDEL support (Redis 6.2+); authentication fails closed if challenges cannot be consumed. Server clock must be accurate. Outbound HTTPS to `appleid.apple.com` must work.
 
 The production mobile bundle ID is defined in `buyology-storemobile/env.ts`. Preview and development use different bundle IDs; production accepts only the configured iOS ID. Test production identity using a signed production/TestFlight build, or use a separate test backend configured for the test bundle ID.
 
@@ -50,6 +54,14 @@ Official references:
 - https://developer.apple.com/help/account/capabilities/configure-private-email-relay-service/
 - https://developer.apple.com/documentation/signinwithapple/verifying-a-user
 
-## GitHub Actions credential selection
+## Choosing between two sets of credentials
 
-Preserve existing `APPLE_*` secrets. New credentials are stored as `APPLE_LOGIN_V2_TEAM_ID`, `APPLE_LOGIN_V2_CLIENT_ID`, `APPLE_LOGIN_V2_KEY_ID`, `APPLE_LOGIN_V2_PRIVATE_KEY`, and `APPLE_LOGIN_V2_REDIRECT_URI`. Repository variable `APPLE_LOGIN_USE_V2=true` selects the entire new set; absent/false selects the legacy set. A missing selected V2 credential does not fall back to a legacy credential, avoiding a mixed key pair. `APPLE_IOS_CLIENT_ID` remains separate. Changing the switch affects the next deployment, not running containers. Credential rollback does not reverse Apple-console grouping or client/backend contract changes; coordinate application versions separately.
+Until the backend's settings moved to the servers' settings file, the deploy held two sets of GitHub
+secrets, `APPLE_*` and `APPLE_LOGIN_V2_*`, and the repository variable `APPLE_LOGIN_USE_V2=true`
+picked the whole V2 set. The one-off migration wrote the set the deploy was using into the file, as
+the keys above; the GitHub secrets are then deleted. Switching to another set now means replacing
+`APPLE_TEAM_ID`, `APPLE_CLIENT_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY` and `APPLE_REDIRECT_URI`
+together on both servers (never a mix of two key pairs) and re-running the deploy. Changing the file
+affects the next deployment, not running containers. `APPLE_IOS_CLIENT_ID` was never part of either
+set and remains separate. Credential rollback does not reverse Apple-console grouping or
+client/backend contract changes; coordinate application versions separately.

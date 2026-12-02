@@ -23,7 +23,12 @@ class PartnershipApplicationTest {
     @Test void partnershipSelectionRequired() { assertFalse(validator.validate(application(answers(),List.of(),"USD 50,000–75,000",null,"")).isEmpty()); }
     @Test void multiplePartnershipInterestsRejected() { assertFalse(validator.validate(application(answers(),List.of("STOCKIST_RETAILER","FUTURE_TERRITORY"),"Investment available subject to final business plan","@company","")).isEmpty()); }
     @Test void unknownAndDuplicatePartnershipsRejected() { for(List<String> choices:List.of(List.of("UNKNOWN"),List.of("STOCKIST","STOCKIST"))) assertFalse(validator.validate(application(answers(),choices,"USD 50,000–75,000",null,"")).isEmpty()); }
-    @Test void invalidInvestmentAndHoneypotRejected() { assertFalse(validator.validate(application(answers(),List.of("STOCKIST"),"USD 1",null,"")).isEmpty()); assertFalse(validator.validate(application(answers(),List.of("STOCKIST"),"USD 50,000–75,000",null,"spam")).isEmpty()); }
+    @Test void invalidInvestmentRejected() { assertFalse(validator.validate(application(answers(),List.of("STOCKIST"),"USD 1",null,"")).isEmpty()); }
+    // A filled honeypot is no longer a validation error, which told the bot what to fix. The controller drops it instead.
+    @Test void filledHoneypotPassesValidationButIsFlagged() {
+        PartnershipApplication bot=application(answers(),List.of("STOCKIST"),"USD 50,000–75,000",null,"spam");
+        assertTrue(validator.validate(bot).isEmpty()); assertTrue(bot.isHoneypotFilled()); assertFalse(valid().isHoneypotFilled());
+    }
     @Test void allBasicContactFieldsRequired() { PartnershipApplication a=valid(); assertFalse(validator.validate(new PartnershipApplication(a.requestId(),"","","","","",null,a.answers(),a.investment(),a.partnerships(),a.whyBuyology(),"",null)).isEmpty()); }
     @Test void reasonIsRequiredAndBounded() {
         PartnershipApplication a=valid();

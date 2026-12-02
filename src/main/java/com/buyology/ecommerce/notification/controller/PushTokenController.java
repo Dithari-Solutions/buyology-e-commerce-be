@@ -1,14 +1,16 @@
 package com.buyology.ecommerce.notification.controller;
 
+import com.buyology.ecommerce.auth.service.TokenService;
 import com.buyology.ecommerce.common.response.ApiResponse;
 import com.buyology.ecommerce.notification.domain.NotificationHistory;
-import com.buyology.ecommerce.notification.domain.UserPushToken;
 import com.buyology.ecommerce.notification.domain.UserPushToken.DeviceType;
 import com.buyology.ecommerce.notification.repository.NotificationHistoryRepository;
-import com.buyology.ecommerce.notification.repository.UserPushTokenRepository;
+import com.buyology.ecommerce.notification.service.PushTokenService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -24,12 +26,15 @@ import java.util.UUID;
 @RequestMapping("/api/v1/notifications")
 public class PushTokenController {
 
-    private final UserPushTokenRepository pushTokenRepository;
+    private final PushTokenService pushTokenService;
     private final NotificationHistoryRepository historyRepository;
+    private final TokenService tokenService;
 
-    public PushTokenController(UserPushTokenRepository pushTokenRepository, NotificationHistoryRepository historyRepository) {
-        this.pushTokenRepository = pushTokenRepository;
+    public PushTokenController(PushTokenService pushTokenService, NotificationHistoryRepository historyRepository,
+                               TokenService tokenService) {
+        this.pushTokenService = pushTokenService;
         this.historyRepository = historyRepository;
+        this.tokenService = tokenService;
     }
 
     /**
@@ -96,29 +101,28 @@ public class PushTokenController {
 
     /**
      * Register or update the FCM push token for the authenticated customer's device.
+     *
+     * <p>The token is taken away from any other account first, and remembered with the sign-in session of
+     * this request's access token, so signing out of that session removes it (see {@link PushTokenService}).
      */
     @PostMapping("/register-token")
     @PreAuthorize("isAuthenticated()")
     public ResponseEntity<ApiResponse<Void>> registerToken(
             @AuthenticationPrincipal UUID userId,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
             @Valid @RequestBody RegisterTokenRequest request) {
 
-        pushTokenRepository.findByUserIdAndDeviceType(userId, request.deviceType())
-                .ifPresentOrElse(
-                        existing -> {
-                            existing.setFcmToken(request.fcmToken());
-                            pushTokenRepository.save(existing);
-                        },
-                        () -> {
-                            UserPushToken token = new UserPushToken();
-                            token.setUserId(userId);
-                            token.setFcmToken(request.fcmToken());
-                            token.setDeviceType(request.deviceType());
-                            pushTokenRepository.save(token);
-                        }
-                );
+        pushTokenService.register(userId, sessionOf(authorization), request.fcmToken(), request.deviceType());
 
         return ApiResponse.success(null, "Push token registered");
+    }
+
+    /** The sign-in session named by the bearer token this request was authenticated with, or null. */
+    private UUID sessionOf(String authorization) {
+        if (authorization == null || !authorization.startsWith("Bearer ")) {
+            return null;
+        }
+        return tokenService.getSessionId(authorization.substring(7));
     }
 
     /**
@@ -130,14 +134,14 @@ public class PushTokenController {
             @AuthenticationPrincipal UUID userId,
             @RequestParam DeviceType deviceType) {
 
-        pushTokenRepository.findByUserIdAndDeviceType(userId, deviceType)
-                .ifPresent(pushTokenRepository::delete);
+        pushTokenService.unregister(userId, deviceType);
 
         return ApiResponse.success(null, "Push token removed");
     }
 
     public record RegisterTokenRequest(
-            @NotBlank String fcmToken,
+            // The column holds 512 characters: a longer value was a 500 at the insert.
+            @NotBlank @Size(max = 512) String fcmToken,
             @NotNull DeviceType deviceType
     ) {}
 }

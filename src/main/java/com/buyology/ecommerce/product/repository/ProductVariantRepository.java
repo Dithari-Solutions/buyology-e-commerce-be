@@ -11,4 +11,7 @@ public interface ProductVariantRepository extends JpaRepository<ProductVariant, 
     List<ProductVariant> findByProductId(UUID productId);
 
     List<ProductVariant> findByProductIdIn(List<UUID> productIds);
+
+    /** The variant whose SKU is this ERPNext item code, if any (SKUs are unique). Used by the distributor stock push. */
+    java.util.Optional<ProductVariant> findBySku(String sku);
 }

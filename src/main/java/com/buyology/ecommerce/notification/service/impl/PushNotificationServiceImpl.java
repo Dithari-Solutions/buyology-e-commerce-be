@@ -21,7 +21,9 @@ import org.springframework.http.MediaType;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.http.HttpHeaders;
 import org.springframework.web.client.RestClient;
+import org.springframework.beans.factory.annotation.Value;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -39,16 +41,45 @@ public class PushNotificationServiceImpl implements PushNotificationService {
 
     private final UserPushTokenRepository pushTokenRepository;
     private final NotificationHistoryRepository historyRepository;
-    private final RestClient expoClient = RestClient.create();
+    private final RestClient expoClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     /** Null when firebase.enabled=false — legacy FCM sends are skipped gracefully. */
     @Autowired(required = false)
     private FirebaseMessaging firebaseMessaging;
 
-    public PushNotificationServiceImpl(UserPushTokenRepository pushTokenRepository, NotificationHistoryRepository historyRepository) {
+    @Autowired
+    public PushNotificationServiceImpl(UserPushTokenRepository pushTokenRepository, NotificationHistoryRepository historyRepository,
+                                       @Value("${expo.access-token:}") String expoAccessToken) {
+        this(pushTokenRepository, historyRepository, expoClientBuilder(expoAccessToken).build());
+    }
+
+    PushNotificationServiceImpl(UserPushTokenRepository pushTokenRepository, NotificationHistoryRepository historyRepository,
+                                RestClient expoClient) {
         this.pushTokenRepository = pushTokenRepository;
         this.historyRepository = historyRepository;
+        this.expoClient = expoClient;
+    }
+
+    /**
+     * The Expo client, signed with the project's access token when one is configured.
+     *
+     * <p>Without the token, Expo only accepts sends while the project's "Enhanced push security" is off,
+     * and then it accepts them from anyone who knows a device's push token. Sending with it lets that
+     * setting be switched on, after which only this backend can push to Buyology's app users.
+     */
+    static RestClient.Builder expoClientBuilder(String expoAccessToken) {
+        // Bounded, because sends run on the shared async pool: a hung Expo call with no timeout held a
+        // pool thread for good, and enough of them stopped every other async job on the replica.
+        org.springframework.http.client.SimpleClientHttpRequestFactory timeouts =
+                new org.springframework.http.client.SimpleClientHttpRequestFactory();
+        timeouts.setConnectTimeout(java.time.Duration.ofSeconds(5));
+        timeouts.setReadTimeout(java.time.Duration.ofSeconds(15));
+        RestClient.Builder builder = RestClient.builder().requestFactory(timeouts);
+        if (expoAccessToken != null && !expoAccessToken.isBlank()) {
+            builder.defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + expoAccessToken.trim());
+        }
+        return builder;
     }
 
     @Override

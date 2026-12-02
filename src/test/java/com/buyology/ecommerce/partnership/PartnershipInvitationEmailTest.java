@@ -32,7 +32,7 @@ class PartnershipInvitationEmailTest {
         assertEquals(preview.html(), payload.get("content").get(0).get("value").asText());
         assertTrue(preview.html().contains("href=\"https://business.buyology.online\""));
         assertTrue(preview.html().contains(">Apply for partnership</a>"));
-        assertEquals("support@buyology.online", payload.get("reply_to").get("email").asText());
+        assertEquals("support@dithari.com", payload.get("reply_to").get("email").asText());
         // Account-level tracking must not rewrite the direct application link after sending.
         var clickTracking = payload.path("tracking_settings").path("click_tracking");
         assertTrue(clickTracking.path("enable").isBoolean());

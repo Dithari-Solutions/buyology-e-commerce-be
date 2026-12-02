@@ -3,26 +3,26 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Buyology — Backend API</title>
+  <title>Dithari — Backend API</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: #f5f4fb;
-      color: #1a1a2e;
+      background: #fbf1dd;
+      color: #052e22;
       min-height: 100vh;
     }
 
     header {
-      background: #402F75;
+      background: #084734;
       color: #fff;
       padding: 0 2rem;
       display: flex;
       align-items: center;
       justify-content: space-between;
       height: 64px;
-      box-shadow: 0 2px 12px rgba(64,47,117,0.18);
+      box-shadow: 0 2px 12px rgba(8,71,52,0.18);
     }
 
     header .logo {
@@ -32,13 +32,13 @@
     }
 
     header .logo span {
-      color: #FBBB14;
+      color: #f7e7c7;
     }
 
     header .badge {
-      background: rgba(251,187,20,0.18);
-      color: #FBBB14;
-      border: 1px solid rgba(251,187,20,0.4);
+      background: rgba(247,231,199,0.18);
+      color: #f7e7c7;
+      border: 1px solid rgba(247,231,199,0.4);
       border-radius: 20px;
       font-size: 0.75rem;
       font-weight: 600;
@@ -47,7 +47,7 @@
     }
 
     .hero {
-      background: linear-gradient(135deg, #402F75 0%, #5b44a8 100%);
+      background: linear-gradient(135deg, #084734 0%, #0b5c44 100%);
       color: #fff;
       text-align: center;
       padding: 80px 2rem 100px;
@@ -60,7 +60,7 @@
       line-height: 1.2;
     }
 
-    .hero h1 span { color: #FBBB14; }
+    .hero h1 span { color: #f7e7c7; }
 
     .hero p {
       font-size: 1.15rem;
@@ -83,7 +83,7 @@
       display: flex;
       align-items: center;
       gap: 2rem;
-      box-shadow: 0 4px 24px rgba(64,47,117,0.10);
+      box-shadow: 0 4px 24px rgba(8,71,52,0.10);
       margin-bottom: 2.5rem;
       flex-wrap: wrap;
     }
@@ -98,15 +98,15 @@
 
     .dot { width: 10px; height: 10px; border-radius: 50%; }
     .dot.green { background: #22c55e; box-shadow: 0 0 6px rgba(34,197,94,0.5); }
-    .dot.purple { background: #402F75; }
-    .dot.yellow { background: #FBBB14; }
+    .dot.brand { background: #084734; }
+    .dot.accent { background: #e2c58a; }
 
-    .status-item strong { color: #1a1a2e; }
+    .status-item strong { color: #052e22; }
 
     h2.section-title {
       font-size: 1.4rem;
       font-weight: 700;
-      color: #402F75;
+      color: #084734;
       margin-bottom: 1.25rem;
       display: flex;
       align-items: center;
@@ -117,7 +117,7 @@
       content: '';
       flex: 1;
       height: 2px;
-      background: linear-gradient(to right, rgba(64,47,117,0.15), transparent);
+      background: linear-gradient(to right, rgba(8,71,52,0.15), transparent);
     }
 
     .grid {
@@ -131,14 +131,14 @@
       background: #fff;
       border-radius: 12px;
       padding: 1.4rem 1.6rem;
-      box-shadow: 0 2px 12px rgba(64,47,117,0.07);
-      border-left: 4px solid #402F75;
+      box-shadow: 0 2px 12px rgba(8,71,52,0.07);
+      border-left: 4px solid #084734;
       transition: transform 0.15s, box-shadow 0.15s;
     }
 
     .card:hover {
       transform: translateY(-3px);
-      box-shadow: 0 8px 28px rgba(64,47,117,0.13);
+      box-shadow: 0 8px 28px rgba(8,71,52,0.13);
     }
 
     .card-header {
@@ -152,7 +152,7 @@
       width: 38px;
       height: 38px;
       border-radius: 9px;
-      background: #f5f4fb;
+      background: #fbf1dd;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -162,7 +162,7 @@
     .card h3 {
       font-size: 1rem;
       font-weight: 700;
-      color: #402F75;
+      color: #084734;
     }
 
     .card p {
@@ -179,30 +179,30 @@
     }
 
     .tag {
-      background: #f5f4fb;
-      color: #402F75;
-      border: 1px solid rgba(64,47,117,0.15);
+      background: #eef5f1;
+      color: #084734;
+      border: 1px solid rgba(8,71,52,0.15);
       border-radius: 20px;
       font-size: 0.75rem;
       font-weight: 500;
       padding: 3px 10px;
     }
 
-    .tag.yellow {
-      background: rgba(251,187,20,0.1);
-      color: #b8860b;
-      border-color: rgba(251,187,20,0.3);
+    .tag.accent {
+      background: #fbf1dd;
+      color: #6b4f12;
+      border-color: #ecd9b0;
     }
 
     footer {
-      background: #402F75;
+      background: #084734;
       color: rgba(255,255,255,0.7);
       text-align: center;
       padding: 1.6rem;
       font-size: 0.85rem;
     }
 
-    footer strong { color: #FBBB14; }
+    footer strong { color: #f7e7c7; }
 
     @media (max-width: 600px) {
       .hero h1 { font-size: 2rem; }
@@ -213,12 +213,12 @@
 <body>
 
 <header>
-  <div class="logo">Buy<span>ology</span></div>
+  <div class="logo">Dithari</div>
   <div class="badge">REST API v1</div>
 </header>
 
 <div class="hero">
-  <h1>Buyology <span>Backend</span> API</h1>
+  <h1>Dithari <span>Backend</span> API</h1>
   <p>E-commerce REST API powering products, stores, payments, authentication, and more.</p>
 </div>
 
@@ -226,8 +226,8 @@
 
   <div class="status-bar">
     <div class="status-item"><span class="dot green"></span> <strong>Server Online</strong></div>
-    <div class="status-item"><span class="dot purple"></span> <strong>Base URL:</strong> /api</div>
-    <div class="status-item"><span class="dot yellow"></span> <strong>Auth:</strong> JWT + Cookie</div>
+    <div class="status-item"><span class="dot brand"></span> <strong>Base URL:</strong> /api</div>
+    <div class="status-item"><span class="dot accent"></span> <strong>Auth:</strong> JWT + Cookie</div>
   </div>
 
   <h2 class="section-title">API Modules</h2>
@@ -245,7 +245,7 @@
         <span class="tag">OTP Email</span>
         <span class="tag">Google OAuth</span>
         <span class="tag">Refresh Token</span>
-        <span class="tag yellow">Password Reset</span>
+        <span class="tag accent">Password Reset</span>
       </div>
     </div>
 
@@ -260,7 +260,7 @@
         <span class="tag">Brands</span>
         <span class="tag">Variants</span>
         <span class="tag">Global Specs</span>
-        <span class="tag yellow">Quick Delivery</span>
+        <span class="tag accent">Quick Delivery</span>
       </div>
     </div>
 
@@ -274,7 +274,7 @@
         <span class="tag">Store CRUD</span>
         <span class="tag">Locations</span>
         <span class="tag">Store Products</span>
-        <span class="tag yellow">Countries</span>
+        <span class="tag accent">Countries</span>
       </div>
     </div>
 
@@ -288,7 +288,7 @@
         <span class="tag">Paymob Card</span>
         <span class="tag">Tabby</span>
         <span class="tag">Tamara</span>
-        <span class="tag yellow">Webhook</span>
+        <span class="tag accent">Webhook</span>
       </div>
     </div>
 
@@ -302,7 +302,7 @@
         <span class="tag">Add Item</span>
         <span class="tag">Update Qty</span>
         <span class="tag">Remove Item</span>
-        <span class="tag yellow">Cart Summary</span>
+        <span class="tag accent">Cart Summary</span>
       </div>
     </div>
 
@@ -316,7 +316,7 @@
         <span class="tag">Reviews</span>
         <span class="tag">Ratings</span>
         <span class="tag">Questions</span>
-        <span class="tag yellow">Admin Moderation</span>
+        <span class="tag accent">Admin Moderation</span>
       </div>
     </div>
 
@@ -330,7 +330,7 @@
         <span class="tag">Create Story</span>
         <span class="tag">Media Upload</span>
         <span class="tag">Translations</span>
-        <span class="tag yellow">View Tracking</span>
+        <span class="tag accent">View Tracking</span>
       </div>
     </div>
 
@@ -344,7 +344,7 @@
         <span class="tag">Profiles</span>
         <span class="tag">Addresses</span>
         <span class="tag">Roles</span>
-        <span class="tag yellow">Permissions</span>
+        <span class="tag accent">Permissions</span>
       </div>
     </div>
 
@@ -354,7 +354,7 @@
 </div>
 
 <footer>
-  &copy; 2025 <strong>Buyology</strong> — E-commerce Backend API &nbsp;·&nbsp; Built with Spring Boot
+  &copy; 2026 <strong>Dithari</strong> — E-commerce Backend API &nbsp;·&nbsp; Built with Spring Boot
 </footer>
 
 </body>

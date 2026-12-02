@@ -8,6 +8,10 @@ import org.slf4j.LoggerFactory;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.Locale;
 
 /**
  * Stateless HMAC-SHA512 validator for Paymob webhook callbacks.
@@ -27,6 +31,16 @@ class PaymobHmacValidator {
 
     private PaymobHmacValidator() {}
 
+    /** The body's SHA-256 in hex: identifies a delivery without being usable as a signature. */
+    static String sha256Hex(String payload) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(payload.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is required of every JVM", e);
+        }
+    }
+
     /**
      * Returns true when the received HMAC matches the one computed from the payload.
      */
@@ -42,20 +56,19 @@ class PaymobHmacValidator {
             String concat = buildConcatString(txn);
 
             // Attempt SHA-512 first (standard for modern Paymob UAE Transaction Callbacks)
-            String computed512 = computeHmac(concat, hmacSecret, "HmacSHA512");
-            if (computed512.equalsIgnoreCase(receivedHmac)) {
+            if (matches(computeHmac(concat, hmacSecret, "HmacSHA512"), receivedHmac)) {
                 return true;
             }
 
             // Fallback to SHA-256 (used by some older merchant accounts or specific intention callbacks)
-            String computed256 = computeHmac(concat, hmacSecret, "HmacSHA256");
-            if (computed256.equalsIgnoreCase(receivedHmac)) {
+            if (matches(computeHmac(concat, hmacSecret, "HmacSHA256"), receivedHmac)) {
                 log.info("[HMAC] Validated using SHA-256 fallback");
                 return true;
             }
 
-            log.warn("[HMAC] Mismatch — received: {}, computed512: {}, computed256: {}", 
-                     receivedHmac, computed512, computed256);
+            // Never the computed values: for a body the sender chose, they are valid signatures that
+            // do not expire. A short hash of the body is enough to find the delivery again.
+            log.warn("[HMAC] Mismatch — body sha256 starts {}", sha256Hex(rawPayload).substring(0, 12));
             log.debug("[HMAC] Concatenated string used: {}", concat);
             
             return false;
@@ -63,6 +76,12 @@ class PaymobHmacValidator {
             log.error("[HMAC] Validation error: {}", e.getMessage());
             return false;
         }
+    }
+
+    /** Constant-time, and case-insensitive as hex always was here. */
+    private static boolean matches(String computed, String received) {
+        return MessageDigest.isEqual(computed.getBytes(StandardCharsets.UTF_8),
+                received.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8));
     }
 
     private static String computeHmac(String data, String key, String algorithm) throws Exception {

@@ -42,6 +42,8 @@ public class StoreProductResponse {
     private Boolean isActive;
     private Boolean b2cEnabled;
     private Boolean b2bEnabled;
+    /** A distributor's region-store listing's own units (V84); null for a listing on the product-wide counts. */
+    private Integer stockOnHand;
     private Instant createdAt;
     private Instant updatedAt;
     private List<StoreVariantResponse> variants;
@@ -122,6 +124,8 @@ public class StoreProductResponse {
     public void setB2cEnabled(Boolean b2cEnabled) { this.b2cEnabled = b2cEnabled; }
     public Boolean getB2bEnabled() { return b2bEnabled; }
     public void setB2bEnabled(Boolean b2bEnabled) { this.b2bEnabled = b2bEnabled; }
+    public Integer getStockOnHand() { return stockOnHand; }
+    public void setStockOnHand(Integer stockOnHand) { this.stockOnHand = stockOnHand; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }

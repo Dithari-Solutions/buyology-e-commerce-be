@@ -85,8 +85,11 @@ public class SupplierAuthService {
             return ApiResponse.failure(HttpStatus.NOT_FOUND, "Supplier account not found");
         }
 
-        AuthCredentials credentials = authCredentialRepository
-                .findByEmailAndProvider(supplier.getContactEmail(), "LOCAL")
+        // Through the supplier's own user id, never the contact email. That field is editable, so
+        // following it could land on any account, including a superadmin's.
+        AuthCredentials credentials = authCredentialRepository.findByUserId(supplier.getUserId()).stream()
+                .filter(c -> "LOCAL".equalsIgnoreCase(c.getProvider()))
+                .findFirst()
                 .orElse(null);
         if (credentials == null) {
             return ApiResponse.failure(HttpStatus.INTERNAL_SERVER_ERROR, "Credentials not found. Please contact support.");

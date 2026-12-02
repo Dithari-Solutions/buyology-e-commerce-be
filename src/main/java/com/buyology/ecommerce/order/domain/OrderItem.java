@@ -70,6 +70,15 @@ public class OrderItem {
     @Column(name = "total_price", nullable = false, precision = 12, scale = 2)
     private BigDecimal totalPrice;
 
+    /**
+     * True when this line's units came out of the store's OWN count (a distributor's region-store listing,
+     * V84) rather than the product-wide counts. Stamped when the order takes them, so the release on
+     * cancellation and the return to stock give them back to the same place, whatever the listing looks
+     * like by then. False on every line that predates V84.
+     */
+    @Column(name = "store_stock_taken", nullable = false)
+    private boolean storeStockTaken = false;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -118,6 +127,9 @@ public class OrderItem {
 
     public BigDecimal getTotalPrice() { return totalPrice; }
     public void setTotalPrice(BigDecimal totalPrice) { this.totalPrice = totalPrice; }
+
+    public boolean isStoreStockTaken() { return storeStockTaken; }
+    public void setStoreStockTaken(boolean storeStockTaken) { this.storeStockTaken = storeStockTaken; }
 
     public Instant getCreatedAt() { return createdAt; }
 }

@@ -70,8 +70,15 @@ public class WalletService {
     @Transactional
     public WalletResponse addInitialCredit(UUID userId, String performedBy,
                                            String currency, String countryCode) {
-        Wallet wallet = walletRepo.findByUserId(userId)
-                .orElseGet(() -> createWallet(userId, currency, countryCode));
+        // Under the wallet lock, so two approvals racing cannot both see "not yet granted".
+        java.util.Optional<Wallet> existing = walletRepo.findByUserIdForUpdate(userId);
+        if (existing.isPresent() && existing.get().getCreditLimit() != null
+                && existing.get().getCreditLimit().signum() > 0) {
+            // The welcome credit is granted once per wallet. Approving an application again, or a
+            // second application for the same account, used to add another AED 5,000 each time.
+            return toResponse(existing.get());
+        }
+        Wallet wallet = existing.orElseGet(() -> createWallet(userId, currency, countryCode));
 
         // Lock wallet currency to membership's currency at activation time
         if (currency != null && !currency.equals(wallet.getCurrency())) {

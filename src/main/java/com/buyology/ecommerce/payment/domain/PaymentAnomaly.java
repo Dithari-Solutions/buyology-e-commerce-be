@@ -66,7 +66,7 @@ public class PaymentAnomaly {
     @Column(name = "detail", columnDefinition = "TEXT")
     private String detail;
 
-    /** LISTENER or RECONCILER — which path noticed it, for diagnosing coverage gaps. */
+    /** LISTENER, RECONCILER, WEBHOOK or RECHECK — which path noticed it, for diagnosing coverage gaps. */
     @Column(name = "detected_by", nullable = false, length = 20)
     private String detectedBy;
 

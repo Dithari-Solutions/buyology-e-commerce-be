@@ -73,6 +73,13 @@ public final class SecurityUtils {
         });
     }
 
+    /** True if the current principal has SUPERADMIN authority. {@link #isAdmin} also says yes to ADMIN. */
+    public static boolean isSuperAdmin() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated()) return false;
+        return auth.getAuthorities().stream().anyMatch(a -> "ROLE_SUPERADMIN".equals(a.getAuthority()));
+    }
+
     /**
      * Resolve the client IP, honoring X-Forwarded-For if present (proxy-aware).
      */

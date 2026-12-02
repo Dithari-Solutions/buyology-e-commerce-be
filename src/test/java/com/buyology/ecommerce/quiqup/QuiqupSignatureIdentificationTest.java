@@ -146,6 +146,6 @@ class QuiqupSignatureIdentificationTest {
      */
     private static com.buyology.ecommerce.quiqup.service.QuiqupDeliveryStatusService inertDispatch() {
         return new com.buyology.ecommerce.quiqup.service.QuiqupDeliveryStatusService(
-                new QuiqupProperties(), null, null);
+                new QuiqupProperties(), null, null, null);
     }
 }

@@ -27,7 +27,7 @@ class PaymobHmacValidatorTest {
      * Full callback payload provided by Paymob in their test email.
      * Wrapped in {"obj": ...} to match the UAE Intention API format.
      */
-    private static final String SAMPLE_PAYLOAD = """
+    static final String SAMPLE_PAYLOAD = """
             {
               "type": "TRANSACTION",
               "obj": {

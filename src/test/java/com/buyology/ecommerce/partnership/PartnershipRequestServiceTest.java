@@ -26,7 +26,7 @@ class PartnershipRequestServiceTest {
         PartnershipApplication a=PartnershipApplicationTest.valid();
         when(repository.findById(a.requestId())).thenReturn(Optional.of(stored(a)));
         assertEquals(a.requestId(),service.submit(a).id()); assertEquals(a.requestId(),service.submit(a).id());
-        verify(repository,times(2)).insertOnce(eq(a.requestId()),anyString(),isNull());
+        verify(repository,times(2)).insertOnce(eq(a.requestId()),anyString(),isNull(),anyString());
         verifyNoInteractions(emails);
     }
     @Test void sameReferenceCannotOverwriteDifferentApplication() throws Exception {
@@ -39,7 +39,7 @@ class PartnershipRequestServiceTest {
         PartnershipApplication a=PartnershipApplicationTest.valid();
         when(repository.findById(a.requestId())).thenReturn(Optional.of(stored(a)));
         service.submit(a);
-        verify(repository).insertOnce(eq(a.requestId()),argThat(json->json.contains(a.whyBuyology())),isNull());
+        verify(repository).insertOnce(eq(a.requestId()),argThat(json->json.contains(a.whyBuyology())),isNull(),eq(PartnershipRequestService.emailHash(a.email())));
         when(repository.findAllByOrderByCreatedAtDesc(any())).thenReturn(new org.springframework.data.domain.PageImpl<>(List.of(stored(a))));
         assertEquals(a.whyBuyology(),service.list(0,null).content().get(0).application().whyBuyology());
     }
@@ -47,7 +47,7 @@ class PartnershipRequestServiceTest {
         PartnershipApplication a=PartnershipApplicationTest.india();
         when(repository.findById(a.requestId())).thenReturn(Optional.of(stored(a)));
         service.submit(a);
-        verify(repository).insertOnce(eq(a.requestId()),anyString(),eq("IN"));
+        verify(repository).insertOnce(eq(a.requestId()),anyString(),eq("IN"),anyString());
     }
     @Test void listFiltersByPartnerSite() throws Exception {
         org.springframework.data.domain.Page<PartnershipRequest> empty=org.springframework.data.domain.Page.empty();
@@ -70,7 +70,7 @@ class PartnershipRequestServiceTest {
     @Test void providerFailureRetainsSavedApplicationAndRetriesThenReportsFailure() throws Exception {
         PartnershipApplication a=PartnershipApplicationTest.valid(); PartnershipRequest request=stored(a);
         when(repository.lockPendingEmails()).thenReturn(List.of(request));
-        when(emails.sendPartnershipReceivedEmail(anyString(),anyString(),anyString(),anyString())).thenReturn(false);
+        when(emails.sendPartnershipReceivedEmail(anyString(),anyString())).thenReturn(false);
         service.sendPendingEmails(); assertEquals("PENDING",request.getEmailStatus()); assertEquals(1,request.getEmailAttempts());
         for(int i=1;i<5;i++) service.sendPendingEmails();
         assertEquals("FAILED",request.getEmailStatus()); assertEquals(5,request.getEmailAttempts()); assertEquals(a,mapper.readValue(request.getPayload(),PartnershipApplication.class));
@@ -78,7 +78,56 @@ class PartnershipRequestServiceTest {
     @Test void providerAcceptanceIsRecorded() throws Exception {
         PartnershipApplication a=PartnershipApplicationTest.valid(); PartnershipRequest request=stored(a);
         when(repository.lockPendingEmails()).thenReturn(List.of(request));
-        when(emails.sendPartnershipReceivedEmail(a.email(),a.name(),a.company(),a.requestId().toString())).thenReturn(true);
+        when(emails.sendPartnershipReceivedEmail(a.email(),a.requestId().toString())).thenReturn(true);
         service.sendPendingEmails(); assertEquals("SENT",request.getEmailStatus()); assertEquals(1,request.getEmailAttempts());
+        assertNotNull(request.getEmailSentAt()); assertEquals(PartnershipRequestService.emailHash(a.email()),request.getContactEmailHash());
+    }
+    @Test void anAddressAlreadyConfirmedTodayGetsNoSecondEmailButTheRequestIsKept() throws Exception {
+        PartnershipApplication a=PartnershipApplicationTest.valid(); PartnershipRequest request=stored(a);
+        when(repository.lockPendingEmails()).thenReturn(List.of(request));
+        when(repository.existsByContactEmailHashAndEmailSentAtAfter(eq(PartnershipRequestService.emailHash(a.email())),any())).thenReturn(true);
+        service.sendPendingEmails();
+        assertEquals("SKIPPED",request.getEmailStatus()); assertEquals(0,request.getEmailAttempts());
+        verifyNoInteractions(emails); verify(repository,never()).delete(any());
+    }
+    @Test void twoRequestsForOneAddressInOneRunSendOneEmail() throws Exception {
+        PartnershipApplication a=PartnershipApplicationTest.valid();
+        PartnershipApplication b=new PartnershipApplication(UUID.randomUUID(),a.name(),a.company(),a.cityCountry(),a.phone(),"  "+a.email().toUpperCase()+" ",a.website(),a.answers(),a.investment(),a.partnerships(),a.whyBuyology(),"",null);
+        PartnershipRequest first=stored(a), second=stored(b);
+        when(repository.lockPendingEmails()).thenReturn(List.of(first,second));
+        when(emails.sendPartnershipReceivedEmail(anyString(),anyString())).thenReturn(true);
+        service.sendPendingEmails();
+        assertEquals("SENT",first.getEmailStatus()); assertEquals("SKIPPED",second.getEmailStatus());
+        verify(emails,times(1)).sendPartnershipReceivedEmail(anyString(),anyString());
+    }
+    @Test void theConfirmationNeverCarriesWhatTheApplicantTyped() throws Exception {
+        // The signature itself is the guarantee: only the address and the reference reach the email.
+        PartnershipApplication a=PartnershipApplicationTest.valid(); PartnershipRequest request=stored(a);
+        when(repository.lockPendingEmails()).thenReturn(List.of(request));
+        service.sendPendingEmails();
+        verify(emails).sendPartnershipReceivedEmail(a.email(),a.requestId().toString());
+    }
+    @Test void anAdminDeleteRemovesTheRequestAndAnUnknownIdIs404() throws Exception {
+        PartnershipApplication a=PartnershipApplicationTest.valid(); PartnershipRequest request=stored(a);
+        when(repository.findById(a.requestId())).thenReturn(Optional.of(request));
+        service.delete(a.requestId());
+        verify(repository).delete(request);
+        UUID unknown=UUID.randomUUID();
+        when(repository.findById(unknown)).thenReturn(Optional.empty());
+        ResponseStatusException missing=assertThrows(ResponseStatusException.class,()->service.delete(unknown));
+        assertEquals(404,missing.getStatusCode().value());
+    }
+    @Test void retentionDeletesOnlyWhenAPeriodIsSet() {
+        assertEquals(0,service.deleteOlderThan(0)); verify(repository,never()).deleteCreatedBefore(any());
+        when(repository.deleteCreatedBefore(any())).thenReturn(3);
+        Instant before=Instant.now();
+        assertEquals(3,service.deleteOlderThan(730));
+        verify(repository).deleteCreatedBefore(argThat(cutoff->!cutoff.isAfter(before.minus(java.time.Duration.ofDays(730)).plusSeconds(5))
+                && cutoff.isAfter(before.minus(java.time.Duration.ofDays(731)))));
+    }
+    @Test void theRetentionJobIsOffByDefault() {
+        PartnershipRequestService mocked=mock(PartnershipRequestService.class);
+        new PartnershipRetentionJob(mocked,0).purge(); verifyNoInteractions(mocked);
+        new PartnershipRetentionJob(mocked,365).purge(); verify(mocked).deleteOlderThan(365);
     }
 }

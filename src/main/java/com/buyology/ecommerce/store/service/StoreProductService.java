@@ -92,6 +92,9 @@ public class StoreProductService {
                 .findByStore_IdAndProduct_Id(storeId, product.getId())
                 .orElse(null);
 
+        requireConsumerPrice(request.getB2cEnabled() != null ? request.getB2cEnabled() : true,
+                request.getStorePrice());
+
         if (existing != null) {
             if (existing.getDeletedAt() == null) {
                 throw new IllegalArgumentException("Product is already assigned to this store");
@@ -178,6 +181,14 @@ public class StoreProductService {
             UUID storeId, UUID storeProductId, UpdateStoreProductRequest request) {
 
         StoreProduct sp = resolveStoreProduct(storeId, storeProductId);
+
+        // Only when the request moves one of the two. An edit to anything else must keep working on a
+        // listing already stored at zero: switching that listing off is how it gets dealt with.
+        if (request.getStorePrice() != null || request.getB2cEnabled() != null) {
+            requireConsumerPrice(
+                    request.getB2cEnabled() != null ? request.getB2cEnabled() : sp.getB2cEnabled(),
+                    request.getStorePrice() != null ? request.getStorePrice() : sp.getStorePrice());
+        }
 
         // One `now` for the whole update, so the validation and the window it stores agree.
         Instant now = Instant.now();
@@ -461,6 +472,19 @@ public class StoreProductService {
     // catalogue, while its comment documented pricing behaviour that had stopped being true.
 
     /**
+     * A listing in the consumer shop has to have a price. The cart charges this figure, so zero there
+     * is a free product. A quote-only listing may hold a placeholder, because nobody is charged it: the
+     * price is agreed on the quote.
+     */
+    private static void requireConsumerPrice(Boolean b2cEnabled, BigDecimal storePrice) {
+        if (Boolean.TRUE.equals(b2cEnabled) && (storePrice == null || storePrice.signum() <= 0)) {
+            throw new IllegalArgumentException(
+                    "A listing in the consumer shop needs a price above zero. "
+                    + "Turn the consumer channel off for a quote-only listing.");
+        }
+    }
+
+    /**
      * Delegates to {@link FlashSalePolicy}, which is also what the flash-sale endpoints validate
      * through — two copies of "a fixed discount must be below the store price" is exactly how one of
      * them ends up one release behind the other.
@@ -541,6 +565,7 @@ public class StoreProductService {
                 .ifPresent(t -> r.setProductTitle(t.getTitle()));
 
         r.setStorePrice(sp.getStorePrice());
+        r.setStockOnHand(sp.getStockOnHand());
         r.setEffectivePrice(sp.effectivePrice(now));
         r.setDiscountType(sp.getDiscountType() != null ? sp.getDiscountType().name() : null);
         r.setDiscountValue(sp.getDiscountValue());

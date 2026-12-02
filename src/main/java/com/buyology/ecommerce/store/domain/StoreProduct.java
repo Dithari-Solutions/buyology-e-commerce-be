@@ -69,6 +69,22 @@ public class StoreProduct {
     @Column(name = "b2b_enabled", nullable = false)
     private Boolean b2bEnabled = false;
 
+    /**
+     * The store's OWN on-hand units of this listing, or null when it has none (V84).
+     *
+     * <p>Null is every Dithari listing: it sells from the product-wide counts exactly as before. A number is a
+     * distributor's region-store listing, which sells only the units Dithari delivered to that store, and the
+     * product-wide counts are never touched for it (they are Dithari's, and ERPNext refreshes them).
+     *
+     * <p>{@code updatable = false} is the concurrency argument. Checkout takes units with a conditional
+     * statement while other code loads and saves this entity (a price change, a flash sale, switching it on);
+     * if the column were in the entity's UPDATE, such a save would write back the count it loaded and undo a
+     * sale made in between. So only {@code StoreProductRepository}'s stock statements change it, and an
+     * entity save never does. It is insertable so a listing can be created with its first delivery.
+     */
+    @Column(name = "stock_on_hand", updatable = false)
+    private Integer stockOnHand;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -293,6 +309,26 @@ public class StoreProduct {
     }
 
     /**
+     * Whether a consumer can buy this listing: the one question add-to-cart, Buy Now and checkout all
+     * ask, so they cannot come to differ.
+     *
+     * <p>Browsing already hides everything this refuses, but product ids are public, and those three
+     * used to ask only {@code isActive}. A quote-only listing could therefore be bought at its stored
+     * figure with no membership, no quote and no minimum, and a placeholder price became a direct
+     * loss. Zero is refused here as well as on the way in, for listings stored before that was.
+     *
+     * <p>{@code storePrice} and not the effective price: a discounted price is floored at
+     * {@link #MIN_UNIT_PRICE}, so a zero list price is what shows a placeholder for what it is.
+     */
+    public boolean isOnConsumerSale() {
+        return Boolean.TRUE.equals(isActive)
+                && Boolean.TRUE.equals(b2cEnabled)
+                && deletedAt == null
+                && storePrice != null
+                && storePrice.signum() > 0;
+    }
+
+    /**
      * Whether this listing is on the FLASH SALE — a live discount that HAS an end in the future.
      *
      * <p>Deliberately not the same question as {@link #hasDiscount(Instant)}: a permanent markdown
@@ -330,6 +366,21 @@ public class StoreProduct {
 
     public void setB2bEnabled(Boolean b2bEnabled) {
         this.b2bEnabled = b2bEnabled;
+    }
+
+    /** The store's own count as loaded; may be stale within a transaction that ran a stock statement. */
+    public Integer getStockOnHand() {
+        return stockOnHand;
+    }
+
+    /** Only for a listing being created: an existing row's count changes through the stock statements. */
+    public void setStockOnHand(Integer stockOnHand) {
+        this.stockOnHand = stockOnHand;
+    }
+
+    /** True for a distributor's region-store listing, which sells from its own count. */
+    public boolean keepsOwnStock() {
+        return stockOnHand != null;
     }
 
     public Instant getCreatedAt() {

@@ -363,7 +363,7 @@ public class SupplierApplicationService {
         }
 
         if (request.getWhyBuyology() == null || request.getWhyBuyology().isBlank()) {
-            return ApiResponse.failure(HttpStatus.BAD_REQUEST, "Please tell us why you want to sell on Buyology");
+            return ApiResponse.failure(HttpStatus.BAD_REQUEST, "Please tell us why you want to sell on Dithari");
         }
 
         if (app.getStatus() != ApplicationStatus.PENDING) {

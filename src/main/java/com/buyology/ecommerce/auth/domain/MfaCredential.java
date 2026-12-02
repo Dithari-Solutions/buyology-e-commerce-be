@@ -47,6 +47,10 @@ public class MfaCredential {
     @Column(name = "updated_at")
     private Instant updatedAt;
 
+    /** The newest TOTP time step accepted, so a code cannot be used twice. Null until the first one. */
+    @Column(name = "last_used_step")
+    private Long lastUsedStep;
+
     public MfaCredential() {}
 
     @PrePersist
@@ -82,4 +86,7 @@ public class MfaCredential {
 
     public Instant getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
+
+    public Long getLastUsedStep() { return lastUsedStep; }
+    public void setLastUsedStep(Long lastUsedStep) { this.lastUsedStep = lastUsedStep; }
 }

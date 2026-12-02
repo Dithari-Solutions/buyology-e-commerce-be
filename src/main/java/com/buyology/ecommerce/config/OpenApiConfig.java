@@ -21,10 +21,10 @@ public class OpenApiConfig {
 
         return new OpenAPI()
                 .info(new Info()
-                        .title("Buyology E-Commerce API")
+                        .title("Dithari E-Commerce API")
                         .version("1.0.0")
                         .description("""
-                                REST API for the Buyology e-commerce platform.
+                                REST API for the Dithari e-commerce platform.
 
                                 **Authentication**: Most write endpoints require a Bearer JWT token obtained
                                 via `POST /api/auth/signin`. Public read endpoints (products, categories, brands)
@@ -36,7 +36,7 @@ public class OpenApiConfig {
                                 pricing to a specific country's stores.
                                 """)
                         .contact(new Contact()
-                                .name("Buyology Team")
+                                .name("Dithari Team")
                                 .email("firdovsirz@gmail.com")))
                 .servers(List.of(
                         new Server().url("http://localhost:8080").description("Local development"),

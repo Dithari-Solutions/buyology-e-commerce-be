@@ -1,6 +1,7 @@
 package com.buyology.ecommerce.role.service;
 
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
+import com.buyology.ecommerce.common.audit.AuditService;
 import com.buyology.ecommerce.role.domain.*;
 import com.buyology.ecommerce.role.dto.*;
 import com.buyology.ecommerce.role.repository.*;
@@ -21,7 +22,7 @@ class CustomRoleServiceTest {
     private final RolePermissionRepository grants = mock(RolePermissionRepository.class);
     private final UserRoleRepository assignments = mock(UserRoleRepository.class);
     private final RoleService service = new RoleService(roles, permissions, grants, assignments,
-            mock(UserRepository.class), mock(AuthCredentialRepository.class));
+            mock(UserRepository.class), mock(AuthCredentialRepository.class), mock(AuditService.class));
 
     private Permission permission(String code) {
         Permission p = new Permission();

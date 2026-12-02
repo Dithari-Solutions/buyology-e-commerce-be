@@ -5,6 +5,14 @@
 #   Redis + RabbitMQ          -> redis-server  10.10.0.5
 # Each replica binds 8080 to its OWN WireGuard IP (WG_BIND_IP) so the port is
 # never public; HAProxy on the Conf server load-balances across both over WG.
+#
+# Where the substituted values come from: the settings file on each web server,
+# /opt/buyology-ecommerce-be/secrets/backend.env, which the deploy hands to every compose
+# call with --env-file. Its template, with every key and its default, is
+# deploy/backend.env.example; docs/ops/server-env.md says how to change a value. Only
+# IMAGE_TAG, WG_BIND_IP, DEPLOY_GID, DOCKER_USERNAME and PAYMOB_BASE_URL come from the deploy
+# script's shell instead. A new setting needs a line here AND in the template (a test checks),
+# and each default below must stay the same as the template's.
 name: buyology-ecommerce-be
 
 services:
@@ -12,17 +20,63 @@ services:
     image: ${DOCKER_USERNAME}/ecommerce-app:${IMAGE_TAG:-latest}
     container_name: ecommerce-app
     restart: always
+    # The JVM runs as appuser on port 8080 and needs no Linux capabilities, and nothing in it should
+    # ever gain privileges through a setuid binary. Memory and pid limits need sizing on the hosts
+    # first (FIX-102), so they are not set here.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     dns: ["8.8.8.8", "1.1.1.1"]
     ports:
-      - "${WG_BIND_IP}:8080:8080"
+      # :? makes compose refuse to start without it. An empty host address publishes the port on every
+      # address, the public one included, and Docker's own firewall rules go around ufw.
+      - "${WG_BIND_IP:?set WG_BIND_IP to this server's WireGuard address}:8080:8080"
+    # The Firebase key on the host is 0640 and owned by the deploy user, so only that user's group can
+    # read it. The container's appuser joins that group to read it; nobody else on the host can.
+    group_add:
+      - "${DEPLOY_GID:?set DEPLOY_GID to the deploy user's group id (id -g)}"
+    # TCP keepalive for this container's sockets, which the JDBC tcpKeepAlive flag below switches on: an
+    # idle peer is probed after 60s and declared dead after 6 unanswered probes 10s apart, about 2
+    # minutes rather than the kernel default of over 2 hours. Keepalive stops while sent data is
+    # unacknowledged, so socketTimeout stays the real bound. A host that refused these would stop the
+    # container from starting; the deploy then rolls back.
+    sysctls:
+      net.ipv4.tcp_keepalive_time: "60"
+      net.ipv4.tcp_keepalive_intvl: "10"
+      net.ipv4.tcp_keepalive_probes: "6"
     environment:
       SPRING_PROFILES_ACTIVE: prod
       SPRING_FLYWAY_BASELINE_ON_MIGRATE: "true"
 
       # ── Postgres (db-server over WG) ──
-      SPRING_DATASOURCE_URL: jdbc:postgresql://10.10.0.4:5432/buyology_production
+      # Seconds, all of them. The driver's defaults put no limit on a reply, so one that never comes
+      # holds its thread, its connection and any lock for good: requests in the 2026-11-04 outage ran
+      # for over a day. Hikari's connection-timeout bounds only the caller waiting for the pool.
+      #
+      # connectTimeout  TCP connect. 10 is the driver default, stated so the budget below adds up.
+      # loginTimeout    All of connection setup: connect, TLS, authentication. 15 = connectTimeout + 5,
+      #                 against a normal 0.3s. Without it there is no limit at all: pgjdbc's own default
+      #                 of 0 beats the login timeout Hikari sets on DriverManager, so a server going
+      #                 silent during login hangs the pool's single connection-adder thread, and the
+      #                 pool can never refill. Requests still give up after Hikari's 5s, so this does
+      #                 not lengthen their wait.
+      # socketTimeout   Longest SILENCE on one read, so it limits a single statement, not an export made
+      #                 of many, and a large result is safe while rows keep arriving. Nothing in the code
+      #                 should stay silent for more than seconds at this data size (the slowest candidates
+      #                 are the revenue and visitor aggregates and the store export), so 300 is margin,
+      #                 not a measurement: tighten it once log_min_duration_statement has real figures.
+      #                 A statement that hits it fails and its connection is dropped. On a COMMIT the
+      #                 outcome is then unknown to the app, and the server may finish an abandoned query.
+      #
+      # Flyway connects on its own, with the same limits but a longer read. DDL can queue behind any open
+      # transaction and a table rewrite says nothing until it ends, and either must not fail the boot.
+      SPRING_DATASOURCE_URL: jdbc:postgresql://10.10.0.4:5432/buyology_production?tcpKeepAlive=true&connectTimeout=10&loginTimeout=15&socketTimeout=300
       SPRING_DATASOURCE_USERNAME: ${DB_USERNAME}
       SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+      SPRING_FLYWAY_URL: jdbc:postgresql://10.10.0.4:5432/buyology_production?tcpKeepAlive=true&connectTimeout=10&loginTimeout=15&socketTimeout=1800
+      SPRING_FLYWAY_USER: ${DB_USERNAME}
+      SPRING_FLYWAY_PASSWORD: ${DB_PASSWORD}
       # First empty-DB boot only: set to `update` (one node), then back to `validate`.
       HIBERNATE_DDL_AUTO: ${HIBERNATE_DDL_AUTO:-validate}
 
@@ -57,8 +111,27 @@ services:
       # Seconds a just-rotated refresh token is still honoured, so a client racing itself (or retrying
       # on a slow connection) is not mistaken for a replay and signed out. 0 = strict single use.
       JWT_REFRESH_REUSE_GRACE_SECONDS: ${JWT_REFRESH_REUSE_GRACE_SECONDS:-120}
-      MFA_SECRET_ENCRYPTION_KEY: ${MFA_SECRET_ENCRYPTION_KEY}
+      # Days one sign-in can last, however often it refreshes. 0 = no limit.
+      JWT_REFRESH_MAX_SESSION_DAYS: ${JWT_REFRESH_MAX_SESSION_DAYS:-365}
+      # The exact dashboard hosts a staff session may be signed in, refreshed and signed out from,
+      # comma-separated. Blank = dashboard/admin/supplier.buyology.online and dashboard.dithari.com.
+      DASHBOARD_ALLOWED_ORIGINS: ${DASHBOARD_ALLOWED_ORIGINS:-}
+      # Hours one dashboard sign-in can last, however often it refreshes. 0 = no limit.
+      DASHBOARD_SESSION_MAX_HOURS: ${DASHBOARD_SESSION_MAX_HOURS:-12}
+      # true refuses verify-otp without the signup cookie, closing the transition path for clients
+      # that do not keep it. See application-prod.properties for when that is safe.
+      AUTH_SIGNUP_REQUIRE_NONCE: ${AUTH_SIGNUP_REQUIRE_NONCE:-false}
+      # true limits staff on system roles to their role's permissions, dropping the ROLE_ADMIN fallback.
+      # Check every admin holds a role covering their job first. Flipping it back is a redeploy.
+      RBAC_STRICT_PERMISSIONS: ${RBAC_STRICT_PERMISSIONS:-false}
+      # AES key for stored authenticator secrets. Required (>= 32 chars, not JWT_SECRET) once MFA_ENABLED=true:
+      # the app refuses to start without it, and the deploy stops before touching the container.
+      MFA_SECRET_ENCRYPTION_KEY: ${MFA_SECRET_ENCRYPTION_KEY:-}
       MFA_ENABLED: ${MFA_ENABLED:-false}
+      # Service accounts (the n8n one) that sign in without the code when they also send the header
+      # X-MFA-Exempt-Key: <MFA_EXEMPT_KEY>. Never a SUPERADMIN. Either one empty = nobody is exempt.
+      MFA_EXEMPT_EMAILS: ${MFA_EXEMPT_EMAILS:-}
+      MFA_EXEMPT_KEY: ${MFA_EXEMPT_KEY:-}
       BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
       COOKIE_SECURE: "true"
@@ -66,9 +139,21 @@ services:
       # ── App config ──
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS}
       WEB_BASE_URL: ${WEB_BASE_URL}
-      # Rate-limit bypass key for trusted server clients (n8n product integration).
+      # The company line in email footers. Unset = "Dithari · United Arab Emirates", as today. The default
+      # is Dithari here, not blank, because the deploy used to pass Dithari for an unset variable.
+      LEGAL_NAME: ${LEGAL_NAME:-Dithari}
+      LEGAL_ADDRESS: ${LEGAL_ADDRESS:-}
+      # false = new product photos are uploaded without the watermark. WATERMARK_LOGO (classpath: or
+      # file:) replaces the Dithari stamp in the jar; empty = that stamp.
+      WATERMARK_ENABLED: ${WATERMARK_ENABLED:-true}
+      WATERMARK_LOGO: ${WATERMARK_LOGO:-}
+      # Lets the n8n product integration past throttling, on the product admin paths only.
       RATE_LIMIT_BYPASS_KEY: ${RATE_LIMIT_BYPASS_KEY:-}
       TRUST_FORWARDED_HEADERS: ${TRUST_FORWARDED_HEADERS:-false}
+      # With trust on: the proxies' own addresses/CIDRs (headers are believed only from these), and a
+      # header the proxy SETS to the client address. See ClientIpResolver. Empty = not used.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      CLIENT_IP_HEADER: ${CLIENT_IP_HEADER:-}
       # Per-minute cap for ONE admin on /api/admin/** (0 = built-in 300). Bump if admins see 429s.
       ADMIN_RATE_LIMIT_PER_MINUTE: ${ADMIN_RATE_LIMIT_PER_MINUTE:-0}
       # Both of these are budgets for the WHOLE PLATFORM while TRUST_FORWARDED_HEADERS is false,
@@ -87,6 +172,15 @@ services:
       COD_ENABLED: ${COD_ENABLED:-false}
       COD_COUNTRIES: ${COD_COUNTRIES:-}
       COD_MAX_ORDER_AED: ${COD_MAX_ORDER_AED:-0}
+
+      # ── Cart-first payment ──
+      # Set false once a full release has logged no "[PAYMENT] Cart-first payment" line.
+      PAYMENTS_CART_FIRST_ENABLED: ${PAYMENTS_CART_FIRST_ENABLED:-true}
+
+      # ── Promo codes ──
+      # The currency FIXED values and minimums are written in. Blank compares raw numbers in any
+      # currency. Check live codes before setting it: see application-prod.properties.
+      PROMO_AMOUNT_CURRENCY: ${PROMO_AMOUNT_CURRENCY:-}
 
       # ── Stock ──
       # Whether the LEGACY products.stock_quantity column may refuse an order. Leave false: it is an
@@ -138,6 +232,13 @@ services:
       PAYMOB_CARD_IFRAME_ID: ${PAYMOB_CARD_IFRAME_ID}
       PAYMOB_TABBY_INTEGRATION_ID: ${PAYMOB_TABBY_INTEGRATION_ID}
       PAYMOB_TAMARA_INTEGRATION_ID: ${PAYMOB_TAMARA_INTEGRATION_ID}
+      # Also refuse success-with-pending and test-mode payments. Off until stored payloads confirm both.
+      PAYMOB_STRICT_PAID_CHECK: ${PAYMOB_STRICT_PAID_CHECK:-false}
+      PAYMOB_OWNER_ID: ${PAYMOB_OWNER_ID:-}
+
+      # ── Public webhooks (Paymob and Quiqup) ──
+      WEBHOOK_MAX_BODY_BYTES: ${WEBHOOK_MAX_BODY_BYTES:-65536}
+      WEBHOOK_REJECTED_RETENTION_DAYS: ${WEBHOOK_REJECTED_RETENTION_DAYS:-30}
 
       # ── Quiqup delivery (STAGING test module; inert unless QUIQUP_ENABLED=true) ──
       QUIQUP_ENABLED: ${QUIQUP_ENABLED:-false}
@@ -148,8 +249,10 @@ services:
       QUIQUP_API_KEY_PREFIX: ${QUIQUP_API_KEY_PREFIX:-Bearer}
       QUIQUP_ACCOUNT_ID: ${QUIQUP_ACCOUNT_ID:-}
       QUIQUP_WEBHOOK_SECRET: ${QUIQUP_WEBHOOK_SECRET:-}
-      # Flip to true only after a delivery has been seen with a valid signature.
+      # Only a verified delivery reaches an order, whatever this says. See application-prod.properties.
       QUIQUP_WEBHOOK_REQUIRE_SIGNATURE: ${QUIQUP_WEBHOOK_REQUIRE_SIGNATURE:-false}
+      QUIQUP_WEBHOOK_MAX_AGE_SECONDS: ${QUIQUP_WEBHOOK_MAX_AGE_SECONDS:-259200}
+      QUIQUP_WEBHOOK_EVENT_RETENTION_DAYS: ${QUIQUP_WEBHOOK_EVENT_RETENTION_DAYS:-0}
       QUIQUP_WEBHOOK_TOKEN: ${QUIQUP_WEBHOOK_TOKEN:-}
       QUIQUP_WEBHOOK_TOKEN_HEADER: ${QUIQUP_WEBHOOK_TOKEN_HEADER:-X-Buyology-Webhook-Token}
       QUIQUP_ALLOW_PRODUCTION_WRITES: ${QUIQUP_ALLOW_PRODUCTION_WRITES:-false}
@@ -215,6 +318,7 @@ services:
       ASSISTANT_TIMEOUT_SECONDS: ${ASSISTANT_TIMEOUT_SECONDS:-45}
       ASSISTANT_MAX_MESSAGES_PER_CONVERSATION: ${ASSISTANT_MAX_MESSAGES_PER_CONVERSATION:-40}
       ASSISTANT_MAX_CONVERSATIONS_PER_VISITOR_PER_DAY: ${ASSISTANT_MAX_CONVERSATIONS_PER_VISITOR_PER_DAY:-20}
+      ASSISTANT_MAX_MESSAGES_PER_DAY: ${ASSISTANT_MAX_MESSAGES_PER_DAY:-5000}
       # Mount an edited assistant-knowledge.md and point here to correct a policy answer without
       # rebuilding the jar. Blank = the copy bundled in the image.
       ASSISTANT_KNOWLEDGE_PATH: ${ASSISTANT_KNOWLEDGE_PATH:-}
@@ -247,6 +351,70 @@ services:
       ANALYTICS_METRICS_CACHE_SECONDS: ${ANALYTICS_METRICS_CACHE_SECONDS:-30}
       ANALYTICS_ACTIVE_WINDOW_MINUTES: ${ANALYTICS_ACTIVE_WINDOW_MINUTES:-5}
       ANALYTICS_IP_SALT: ${ANALYTICS_IP_SALT:-}
+      # Expo access token: signs every push so Expo's Enhanced push security can be on. Blank = unsigned.
+      EXPO_ACCESS_TOKEN: ${EXPO_ACCESS_TOKEN:-}
+      # Cloudflare Turnstile secret for the partner forms. Blank = no check.
+      TURNSTILE_SECRET: ${TURNSTILE_SECRET:-}
+      # Days partner applications are kept before they are deleted. 0 = kept.
+      PARTNERSHIP_RETENTION_DAYS: ${PARTNERSHIP_RETENTION_DAYS:-0}
+      # Sentinel's monitor token (at least 32 characters). Blank = the monitor feed is off.
+      MONITOR_TOKEN: ${MONITOR_TOKEN:-}
+      # ── Distributor programme (distributor.dithari.com); everything external ships off ──
+      DISTRIBUTOR_DASHBOARD_URL: ${DISTRIBUTOR_DASHBOARD_URL:-https://distributor.dithari.com}
+      # Blank = https://distributor.dithari.com plus the origin of DISTRIBUTOR_DASHBOARD_URL. The same origin
+      # must be on CORS_ALLOWED_ORIGINS.
+      DISTRIBUTOR_ALLOWED_ORIGINS: ${DISTRIBUTOR_ALLOWED_ORIGINS:-}
+      DISTRIBUTOR_NOTIFY_EMAILS: ${DISTRIBUTOR_NOTIFY_EMAILS:-}
+      DISTRIBUTOR_CURRENCY: ${DISTRIBUTOR_CURRENCY:-USD}
+      DISTRIBUTOR_VAT_RATE_PERCENT: ${DISTRIBUTOR_VAT_RATE_PERCENT:-5}
+      DISTRIBUTOR_DELIVERY_STANDARD_FEE: ${DISTRIBUTOR_DELIVERY_STANDARD_FEE:-49}
+      DISTRIBUTOR_DELIVERY_EXPRESS_FEE: ${DISTRIBUTOR_DELIVERY_EXPRESS_FEE:-129}
+      DISTRIBUTOR_DELIVERY_FREIGHT_FEE: ${DISTRIBUTOR_DELIVERY_FREIGHT_FEE:-390}
+      DISTRIBUTOR_BANK_TRANSFER_DUE_DAYS: ${DISTRIBUTOR_BANK_TRANSFER_DUE_DAYS:-7}
+      DISTRIBUTOR_CARD_ORDER_EXPIRY_HOURS: ${DISTRIBUTOR_CARD_ORDER_EXPIRY_HOURS:-48}
+      DISTRIBUTOR_INVITE_TTL_HOURS: ${DISTRIBUTOR_INVITE_TTL_HOURS:-72}
+      # ERPNext catalog mirror and Sales Order push (both also need ERPNEXT_ENABLED=true).
+      DISTRIBUTOR_CATALOG_SYNC_ENABLED: ${DISTRIBUTOR_CATALOG_SYNC_ENABLED:-false}
+      DISTRIBUTOR_CATALOG_SYNC_INTERVAL_MS: ${DISTRIBUTOR_CATALOG_SYNC_INTERVAL_MS:-1800000}
+      DISTRIBUTOR_ERP_PRICE_LIST: ${DISTRIBUTOR_ERP_PRICE_LIST:-Distributor Price}
+      DISTRIBUTOR_ERP_WAREHOUSES: ${DISTRIBUTOR_ERP_WAREHOUSES:-}
+      DISTRIBUTOR_ERP_USE_STANDARD_RATE: ${DISTRIBUTOR_ERP_USE_STANDARD_RATE:-false}
+      DISTRIBUTOR_ERP_SYNC_ORDERS: ${DISTRIBUTOR_ERP_SYNC_ORDERS:-false}
+      DISTRIBUTOR_ERP_SUBMIT_SALES_ORDERS: ${DISTRIBUTOR_ERP_SUBMIT_SALES_ORDERS:-false}
+      # Dithari's receiving account. All blank = the dashboard shows "test details" and no account.
+      DISTRIBUTOR_BANK_NAME: ${DISTRIBUTOR_BANK_NAME:-}
+      DISTRIBUTOR_BANK_ACCOUNT_NAME: ${DISTRIBUTOR_BANK_ACCOUNT_NAME:-}
+      DISTRIBUTOR_BANK_IBAN: ${DISTRIBUTOR_BANK_IBAN:-}
+      DISTRIBUTOR_BANK_SWIFT: ${DISTRIBUTOR_BANK_SWIFT:-}
+      DISTRIBUTOR_BANK_CURRENCY: ${DISTRIBUTOR_BANK_CURRENCY:-USD}
+      DISTRIBUTOR_BANK_ADDRESS: ${DISTRIBUTOR_BANK_ADDRESS:-}
+      # Stripe card payments: off unless STRIPE_ENABLED=true and both secrets are set.
+      STRIPE_ENABLED: ${STRIPE_ENABLED:-false}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_PUBLISHABLE_KEY: ${STRIPE_PUBLISHABLE_KEY:-}
+      STRIPE_WEBHOOK_TOLERANCE_SECONDS: ${STRIPE_WEBHOOK_TOLERANCE_SECONDS:-300}
+      # Distributor commerce policies (checkpoint 2): unpaid bank-transfer orders cancelled after N days (0 =
+      # never) with a reminder before; over-payments become account credit; whether buyers may send proofs;
+      # return windows; whether a distributor store's own retail sales go to Dithari's ERPNext.
+      DISTRIBUTOR_UNPAID_CANCEL_DAYS: ${DISTRIBUTOR_UNPAID_CANCEL_DAYS:-14}
+      DISTRIBUTOR_UNPAID_REMINDER_DAYS_BEFORE: ${DISTRIBUTOR_UNPAID_REMINDER_DAYS_BEFORE:-3}
+      DISTRIBUTOR_OVERPAYMENT_TO_CREDIT: ${DISTRIBUTOR_OVERPAYMENT_TO_CREDIT:-true}
+      DISTRIBUTOR_BUYER_CAN_SUBMIT_PROOF: ${DISTRIBUTOR_BUYER_CAN_SUBMIT_PROOF:-false}
+      DISTRIBUTOR_RETURN_WINDOW_DAYS: ${DISTRIBUTOR_RETURN_WINDOW_DAYS:-14}
+      DISTRIBUTOR_RETURN_DEFECT_DAYS: ${DISTRIBUTOR_RETURN_DEFECT_DAYS:-365}
+      DISTRIBUTOR_STORE_SALES_TO_ERP: ${DISTRIBUTOR_STORE_SALES_TO_ERP:-false}
+      # Distributor programme and network (checkpoint 2): reminder jobs on, the dashboard's default rules.
+      DISTRIBUTOR_PROGRAMME_JOBS_ENABLED: ${DISTRIBUTOR_PROGRAMME_JOBS_ENABLED:-true}
+      DISTRIBUTOR_LEAD_RESPONSE_HOURS: ${DISTRIBUTOR_LEAD_RESPONSE_HOURS:-48}
+      DISTRIBUTOR_SELL_OUT_DUE_DAY: ${DISTRIBUTOR_SELL_OUT_DUE_DAY:-5}
+      DISTRIBUTOR_SELL_OUT_FIRST_PERIOD: ${DISTRIBUTOR_SELL_OUT_FIRST_PERIOD:-}
+      DISTRIBUTOR_REBATE_TIERS: "${DISTRIBUTOR_REBATE_TIERS:-90:1,100:2,120:3}"
+      DISTRIBUTOR_MDF_ACCRUAL_PERCENT: ${DISTRIBUTOR_MDF_ACCRUAL_PERCENT:-1}
+      DISTRIBUTOR_DOCUMENT_EXPIRY_WARNING_DAYS: ${DISTRIBUTOR_DOCUMENT_EXPIRY_WARNING_DAYS:-30}
+      DISTRIBUTOR_SUPPORT_RESPONSE_HOURS: "${DISTRIBUTOR_SUPPORT_RESPONSE_HOURS:-urgent:4,high:8,normal:24,low:48}"
+      DISTRIBUTOR_SUPPORT_REOPEN_DAYS: ${DISTRIBUTOR_SUPPORT_REOPEN_DAYS:-7}
+      DISTRIBUTOR_SUPPORT_NOTIFY_EMAILS: ${DISTRIBUTOR_SUPPORT_NOTIFY_EMAILS:-}
 
       # ── Twilio (phone OTP) ──
       TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID}

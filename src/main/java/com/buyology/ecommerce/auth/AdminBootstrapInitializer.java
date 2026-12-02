@@ -25,8 +25,9 @@ import org.springframework.transaction.annotation.Transactional;
  * now requires an existing ADMIN/SUPERADMIN. To break that chicken-and-egg on a clean
  * deployment, set the env vars {@code BOOTSTRAP_ADMIN_EMAIL} and
  * {@code BOOTSTRAP_ADMIN_PASSWORD}; this runner creates the account once (idempotent —
- * it is a no-op if a LOCAL credential with that email already exists, or if the vars
- * are blank). Runs after {@link com.buyology.ecommerce.role.RoleDataInitializer}.
+ * it is a no-op if any SUPERADMIN already exists, if a LOCAL credential with that email
+ * already exists, or if the vars are blank). Runs after
+ * {@link com.buyology.ecommerce.role.RoleDataInitializer}.
  */
 @Component
 @Order(100)
@@ -67,6 +68,14 @@ public class AdminBootstrapInitializer implements ApplicationRunner {
         if (bootstrapEmail == null || bootstrapEmail.isBlank()
                 || bootstrapPassword == null || bootstrapPassword.isBlank()) {
             return; // not configured — nothing to do
+        }
+
+        // Deleting an admin renames the credential, so the email check below cannot see a bootstrap
+        // account that was removed on purpose. Any superadmin at all means this is not a fresh
+        // database, and the account must not come back with the known password from the environment.
+        if (!userRoleRepository.findUserIdsByRoleName("SUPERADMIN").isEmpty()) {
+            log.info("[BOOTSTRAP] A SUPERADMIN already exists; skipping bootstrap.");
+            return;
         }
 
         String email = bootstrapEmail.trim().toLowerCase();

@@ -13,6 +13,9 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.time.Instant;
+import java.util.UUID;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -49,6 +52,15 @@ class WebhookIdempotencyConstraintIT {
         assertThrows(DataIntegrityViolationException.class,
                 () -> repo.saveAndFlush(new ProcessedWebhookEvent("paymob-txn-364384894")),
                 "a replayed webhook event_key must collide on the unique constraint");
+    }
+
+    @Test
+    void claim_reportsADuplicateWithoutAnError_andTheTransactionStaysUsable() {
+        assertEquals(1, repo.claim(UUID.randomUUID(), "36914143:success", Instant.now()));
+        assertEquals(0, repo.claim(UUID.randomUUID(), "36914143:success", Instant.now()),
+                "a repeat delivery is a row count, not an exception");
+        // A real failed INSERT would have aborted this transaction, and this read with it.
+        assertEquals(1, repo.count());
     }
 
     @Test

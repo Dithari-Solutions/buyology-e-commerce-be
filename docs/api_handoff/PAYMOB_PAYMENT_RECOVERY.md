@@ -35,6 +35,43 @@ provided transaction is confirmed successful at Paymob. Declines cannot be confi
   repeatedly processing only the latest 40 attempts. Its existing grace period,
   lookback and per-run limit remain in effect.
 
+## Callback confirmation
+
+A valid signature no longer settles anything by itself. A callback reporting success makes the
+backend read that transaction from Paymob, and only Paymob's own record settles the payment: it must
+be paid, name this attempt, and match its amount and currency. Declines and pending callbacks are
+applied without a lookup, as before.
+
+If Paymob cannot be asked, the payment stays PENDING or PROCESSING, the event is not claimed, the
+audit row says `Paymob could not be asked`, and the webhook answers 503 so Paymob delivers it again.
+The settlement sweep also picks up order payments, about 20 minutes after they started. It does not
+cover courier fees, cart-first payments or credit paybacks, so those depend on the redelivery.
+
+The webhook, the sweep and the admin lookup share one definition of paid. Refunds, voids and
+authorizations never count, and a refund or void of a payment that was never settled raises an
+UNEXPECTED_ORDER_STATE anomaly for review. `PAYMOB_STRICT_PAID_CHECK=true` also refuses success beside
+pending and `is_live: false`. It is off until stored payloads show neither happens on a real payment.
+Leave it off for a test payment on production.
+
+## B2B credit paybacks
+
+A payback is matched on the signed Paymob order id stored when its checkout opened
+(`credit_payback_attempts`), never on the unsigned reference. The callback's fields must have their
+exact formats, Paymob must confirm the transaction, the amount must be the one that checkout charged,
+and credit stops at what is outstanding. A closed or reversed usage takes no credit.
+
+A checkout opened before this table existed has no row. It is credited only if Paymob's own record
+carries the `CRED-` reference. Refused paybacks stay in `payment_webhook_events` with their reason in
+`error`. No admin action closes a usage: the wallet adjustment endpoint credits the wallet only.
+
+## Webhook bodies and retention
+
+Bodies over `WEBHOOK_MAX_BODY_BYTES` (64 KiB) get 413 and form or multipart bodies get 415, before
+anything reads them. A delivery that fails its signature keeps only a hash, size, source and time, and
+is deleted after `WEBHOOK_REJECTED_RETENTION_DAYS` (30). Signed rows in `payment_webhook_events` are
+never deleted. Verified rows in `quiqup_test_events` are deleted only if
+`QUIQUP_WEBHOOK_EVENT_RETENTION_DAYS` is set. It defaults to 0, which keeps them.
+
 ## Signup contact and dashboard display
 
 Current web and mobile email/password signup forms collect an international phone.

@@ -41,7 +41,7 @@ public class SmsService {
             Message message = Message.creator(
                     new PhoneNumber(phone),
                     new PhoneNumber(twilioProperties.getPhoneNumber()),
-                    "Your Buyology verification code is: " + otpCode + ". Valid for 10 minutes. Do not share this code."
+                    "Your Dithari verification code is: " + otpCode + ". Valid for 10 minutes. Do not share this code."
             ).create();
 
             log.info("SMS OTP sent to {} — SID: {}", mask(phone), message.getSid());

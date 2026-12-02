@@ -21,6 +21,7 @@ import org.springframework.web.util.UriComponentsBuilder;
 import com.buyology.ecommerce.auth.domain.AuthCredentials;
 import com.buyology.ecommerce.auth.dto.FacebookOAuthRequest;
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
+import com.buyology.ecommerce.common.exception.ErrorReference;
 import com.buyology.ecommerce.infrastructure.config.FacebookProperties;
 import com.buyology.ecommerce.user.domain.Users;
 import com.buyology.ecommerce.user.repository.UserRepository;
@@ -39,6 +40,10 @@ public class FacebookOAuthService {
 
     private static final Logger log = LoggerFactory.getLogger(FacebookOAuthService.class);
     private static final String GRAPH_BASE = "https://graph.facebook.com/v19.0";
+    private static final String TOKEN_EXCHANGE_URL = GRAPH_BASE + "/oauth/access_token"
+            + "?client_id={clientId}&client_secret={clientSecret}&redirect_uri={redirectUri}&code={code}";
+    private static final String DEBUG_TOKEN_URL = GRAPH_BASE
+            + "/debug_token?input_token={inputToken}&access_token={appAccessToken}";
 
     private final FacebookProperties facebookProperties;
     private final RestTemplate restTemplate;
@@ -109,23 +114,21 @@ public class FacebookOAuthService {
                 ? request.getRedirectUri()
                 : facebookProperties.getRedirectUri();
 
-        String url = UriComponentsBuilder.fromHttpUrl(GRAPH_BASE + "/oauth/access_token")
-                .queryParam("client_id", facebookProperties.getAppId())
-                .queryParam("client_secret", facebookProperties.getAppSecret())
-                .queryParam("redirect_uri", redirectUri)
-                .queryParam("code", request.getCode())
-                .toUriString();
-
         try {
-            ResponseEntity<Map> resp = restTemplate.getForEntity(url, Map.class);
+            // URI variables, not a pre-built string. RestTemplate reports the string it is given as
+            // the uri tag of its client metrics, and it encodes that string a second time.
+            ResponseEntity<Map> resp = restTemplate.getForEntity(TOKEN_EXCHANGE_URL, Map.class,
+                    facebookProperties.getAppId(), facebookProperties.getAppSecret(), redirectUri,
+                    request.getCode());
             Map body = resp.getBody();
             if (body == null || body.get("access_token") == null) {
                 throw new RuntimeException("Facebook returned empty token response");
             }
             return (String) body.get("access_token");
         } catch (HttpClientErrorException e) {
-            log.error("Facebook token exchange failed: {}", e.getResponseBodyAsString());
-            throw new IllegalArgumentException("Facebook OAuth failed: " + e.getResponseBodyAsString());
+            String reference = ErrorReference.next();
+            log.error("Facebook token exchange failed [ref {}]: {}", reference, e.getResponseBodyAsString());
+            throw new IllegalArgumentException("Facebook sign-in failed. Reference: " + reference);
         }
     }
 
@@ -136,12 +139,9 @@ public class FacebookOAuthService {
     @SuppressWarnings("unchecked")
     private String validateNativeAccessToken(String accessToken) {
         String appAccessToken = facebookProperties.getAppId() + "|" + facebookProperties.getAppSecret();
-        String url = UriComponentsBuilder.fromHttpUrl(GRAPH_BASE + "/debug_token")
-                .queryParam("input_token", accessToken)
-                .queryParam("access_token", appAccessToken)
-                .toUriString();
         try {
-            ResponseEntity<Map> resp = restTemplate.getForEntity(url, Map.class);
+            ResponseEntity<Map> resp = restTemplate.getForEntity(DEBUG_TOKEN_URL, Map.class,
+                    accessToken, appAccessToken);
             Map<String, Object> body = resp.getBody() == null ? Map.of() : resp.getBody();
             Map<String, Object> data = (Map<String, Object>) body.get("data");
             if (data == null) {

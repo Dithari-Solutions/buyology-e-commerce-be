@@ -26,6 +26,7 @@ import com.buyology.ecommerce.auth.service.TokenService;
 import com.buyology.ecommerce.auth.domain.AuthCredentials;
 import com.buyology.ecommerce.auth.service.TokenService.RotateTokensResult;
 import com.buyology.ecommerce.common.response.ApiResponse;
+import com.buyology.ecommerce.notification.service.PushTokenService;
 import com.buyology.ecommerce.user.domain.Users;
 
 import io.swagger.v3.oas.annotations.Operation;
@@ -46,19 +47,22 @@ public class AuthController {
     private final FacebookOAuthService facebookOAuthService;
     private final SnapchatOAuthService snapchatOAuthService;
     private final TokenService tokenService;
+    private final PushTokenService pushTokenService;
 
     public AuthController(AuthService authService,
             GoogleOAuthService googleOAuthService,
             AppleOAuthService appleOAuthService,
             FacebookOAuthService facebookOAuthService,
             SnapchatOAuthService snapchatOAuthService,
-            TokenService tokenService) {
+            TokenService tokenService,
+            PushTokenService pushTokenService) {
         this.authService = authService;
         this.googleOAuthService = googleOAuthService;
         this.appleOAuthService = appleOAuthService;
         this.facebookOAuthService = facebookOAuthService;
         this.snapchatOAuthService = snapchatOAuthService;
         this.tokenService = tokenService;
+        this.pushTokenService = pushTokenService;
     }
 
     // ── Registration ──────────────────────────────────────────────────────────
@@ -130,16 +134,33 @@ public class AuthController {
             @CookieValue(name = TokenService.REFRESH_TOKEN_COOKIE, required = false) String sharedRefreshToken,
             @CookieValue(name = TokenService.DASHBOARD_REFRESH_TOKEN_COOKIE, required = false)
                     String dashboardRefreshToken,
+            @CookieValue(name = TokenService.DISTRIBUTOR_REFRESH_TOKEN_COOKIE, required = false)
+                    String distributorRefreshToken,
             HttpServletRequest httpRequest) {
 
         String audience = resolveAudience(httpRequest);
+        String origin = httpRequest.getHeader(HttpHeaders.ORIGIN);
 
-        // Prefer the slot that belongs to this client, and fall back to the shared one. The fallback
-        // is what migrates a dashboard session issued before the split: it presents the old shared
-        // cookie once, and the rotation below writes the replacement into the dashboard's own slot.
-        String refreshToken = "dashboard".equals(audience)
+        // The refresh cookies travel to every site on the CORS list, so a page that is not a dashboard
+        // host may not ask for a dashboard session. Refused before any token is read or rotated.
+        if ("dashboard".equals(audience) && !tokenService.isDashboardOrigin(origin)) {
+            return ApiResponse.failure(HttpStatus.FORBIDDEN, "Dashboard sessions are only available from the dashboard");
+        }
+        if ("distributor".equals(audience) && !tokenService.isDistributorOrigin(origin)) {
+            return ApiResponse.failure(HttpStatus.FORBIDDEN, "Distributor sessions are only available from the distributor dashboard");
+        }
+
+        // Prefer the slot that belongs to this client. Only the dashboard falls back to the shared one,
+        // which migrates a dashboard session issued before the split: it presents the old shared cookie
+        // once, and the rotation below writes the replacement into the dashboard's own slot. Any other
+        // client never touches the dashboard's cookie, because that is how a storefront script reached
+        // a staff session.
+        // The distributor dashboard reads its own slot only: it has no sessions from before the split.
+        String refreshToken = "distributor".equals(audience)
+                ? firstPresent(distributorRefreshToken, null)
+                : "dashboard".equals(audience)
                 ? firstPresent(dashboardRefreshToken, sharedRefreshToken)
-                : firstPresent(sharedRefreshToken, dashboardRefreshToken);
+                : firstPresent(sharedRefreshToken, null);
 
         if (refreshToken == null) {
             return ApiResponse.failure(HttpStatus.UNAUTHORIZED, "No refresh token provided");
@@ -147,12 +168,14 @@ public class AuthController {
 
         try {
             String deviceInfo = httpRequest.getHeader("User-Agent");
-            RotateTokensResult result = tokenService.rotateTokens(refreshToken, deviceInfo, audience);
+            RotateTokensResult result = tokenService.rotateTokens(refreshToken, deviceInfo, audience, origin);
 
             return ResponseEntity.ok()
                     .header(HttpHeaders.SET_COOKIE, result.refreshCookieHeader())
                     .body(new ApiResponse<>(200, "Token refreshed successfully", result.signInResponse()));
 
+        } catch (TokenService.DashboardOriginRefusedException e) {
+            return ApiResponse.failure(HttpStatus.FORBIDDEN, e.getMessage());
         } catch (SecurityException e) {
             return ApiResponse.failure(HttpStatus.UNAUTHORIZED, e.getMessage());
         } catch (Exception e) {
@@ -163,31 +186,85 @@ public class AuthController {
 
     // ── Logout ────────────────────────────────────────────────────────────────
 
+    /**
+     * Ends the session and clears the cookie. Clients should call {@code /auth/refresh/logout}.
+     *
+     * <p>The refresh cookie has {@code Path=/auth/refresh}, so a browser or an app's cookie jar sends it
+     * under that path and nowhere else. {@code /auth/logout} therefore never saw it: it revoked nothing
+     * and only cleared the client's copy, leaving a copied token good until it expired. It stays because
+     * installed apps still call it, and its Set-Cookie is still what clears their cookie. Widening the
+     * cookie path instead is not an option: browsers would keep the old cookie and send it first.
+     */
     @Operation(summary = "Logout",
-            description = "Revokes the refresh token in the database and clears the HttpOnly cookie.")
-    @PostMapping("/logout")
+            description = "POST /auth/refresh/logout revokes the session in the database and clears the "
+                    + "HttpOnly cookie. POST /auth/logout is kept for older clients: the cookie's path keeps "
+                    + "it from reaching that address, so it only clears the cookie.")
+    @PostMapping({"/logout", "/refresh/logout"})
     public ResponseEntity<ApiResponse<String>> logout(
             @CookieValue(name = TokenService.REFRESH_TOKEN_COOKIE, required = false) String sharedRefreshToken,
             @CookieValue(name = TokenService.DASHBOARD_REFRESH_TOKEN_COOKIE, required = false)
                     String dashboardRefreshToken,
+            @CookieValue(name = TokenService.DISTRIBUTOR_REFRESH_TOKEN_COOKIE, required = false)
+                    String distributorRefreshToken,
             HttpServletRequest httpRequest) {
 
         String audience = resolveAudience(httpRequest);
 
+        // X-Client-Type is only a claim. A page that is not the dashboard does not speak for it.
+        if ("dashboard".equals(audience)
+                && !tokenService.isDashboardOrigin(httpRequest.getHeader(HttpHeaders.ORIGIN))) {
+            return ApiResponse.failure(HttpStatus.FORBIDDEN, "Dashboard sessions are only available from the dashboard");
+        }
+        if ("distributor".equals(audience)
+                && !tokenService.isDistributorOrigin(httpRequest.getHeader(HttpHeaders.ORIGIN))) {
+            return ApiResponse.failure(HttpStatus.FORBIDDEN, "Distributor sessions are only available from the distributor dashboard");
+        }
+
         // Sign out only the client that asked. Revoking every slot would make a storefront sign-out
         // end the admin's dashboard session in another tab, which is exactly what the split cookie
-        // was introduced to stop.
-        String refreshToken = "dashboard".equals(audience)
+        // was introduced to stop. That is also why, unlike a refresh, only the dashboard falls back
+        // to another slot: its session may still sit in the shared one, and no other client's does.
+        String refreshToken = "distributor".equals(audience)
+                ? firstPresent(distributorRefreshToken, null)
+                : "dashboard".equals(audience)
                 ? firstPresent(dashboardRefreshToken, sharedRefreshToken)
-                : firstPresent(sharedRefreshToken, dashboardRefreshToken);
+                : firstPresent(sharedRefreshToken, null);
 
         if (refreshToken != null) {
+            // Read first: whose session this is, for what it left on the device.
+            var session = sessionOwner(refreshToken);
             tokenService.revokeRefreshToken(refreshToken);
+            session.ifPresent(owner -> forgetDevice(owner, audience));
         }
 
         return ResponseEntity.ok()
                 .header(HttpHeaders.SET_COOKIE, tokenService.buildClearRefreshTokenCookieString(audience))
                 .body(new ApiResponse<>(200, "Logged out successfully", null));
+    }
+
+    /** Whose session the cookie belongs to, or empty when it cannot be read. Never fails the sign-out. */
+    private java.util.Optional<TokenService.SessionOwner> sessionOwner(String refreshToken) {
+        try {
+            return tokenService.sessionOf(refreshToken);
+        } catch (RuntimeException e) {
+            log.warn("Could not read the session being signed out: {}", e.getMessage());
+            return java.util.Optional.empty();
+        }
+    }
+
+    /**
+     * Stops the signed-out account's pushes on this device. Done here, with the refresh cookie, because the
+     * app's own DELETE of its push token carries the access token, which is refused once that has expired,
+     * and the phone then kept receiving the account's notifications. Never fails the sign-out.
+     */
+    private void forgetDevice(TokenService.SessionOwner session, String audience) {
+        try {
+            String client = session.clientType() != null ? session.clientType() : audience;
+            pushTokenService.forgetSession(session.userId(), session.sessionId(), "mobile".equals(client),
+                    session.live());
+        } catch (RuntimeException e) {
+            log.warn("Push token clean-up after sign-out failed: {}", e.getMessage());
+        }
     }
 
     /** The client this request speaks for, defaulting to the storefront when it does not say. */
@@ -197,7 +274,7 @@ public class AuthController {
             return "web";
         }
         return switch (header.trim().toLowerCase()) {
-            case "dashboard", "web", "mobile" -> header.trim().toLowerCase();
+            case "dashboard", "distributor", "web", "mobile" -> header.trim().toLowerCase();
             default -> "web";
         };
     }

@@ -111,7 +111,7 @@ public class SupplierPortalController {
                 request,
                 files,
                 java.util.UUID.fromString(storeId),
-                new java.math.BigDecimal(storePrice));
+                com.buyology.ecommerce.common.utils.BoundedDecimals.parse(storePrice));
     }
 
     // ── Product draft / publish / trash ──────────────────────────────────────

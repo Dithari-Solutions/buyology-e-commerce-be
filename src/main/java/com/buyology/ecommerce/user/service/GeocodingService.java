@@ -7,7 +7,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestTemplate;
-import org.springframework.web.util.UriComponentsBuilder;
 
 /**
  * Validates a delivery address against the Google Maps Geocoding API.
@@ -19,7 +18,8 @@ import org.springframework.web.util.UriComponentsBuilder;
 public class GeocodingService {
 
     private static final Logger log = LoggerFactory.getLogger(GeocodingService.class);
-    private static final String GEOCODING_URL = "https://maps.googleapis.com/maps/api/geocode/json";
+    private static final String GEOCODING_URL =
+            "https://maps.googleapis.com/maps/api/geocode/json?address={address}&key={key}";
 
     private final RestTemplate restTemplate;
     private final GoogleMapsProperties googleMapsProperties;
@@ -46,14 +46,11 @@ public class GeocodingService {
                                                String country, String postalCode) {
         String rawAddress = buildAddressString(addressLine1, addressLine2, city, state, country, postalCode);
 
-        String url = UriComponentsBuilder.fromUriString(GEOCODING_URL)
-                .queryParam("address", rawAddress)
-                .queryParam("key", googleMapsProperties.getApiKey())
-                .build()
-                .toUriString();
-
         try {
-            String responseBody = restTemplate.getForObject(url, String.class);
+            // URI variables, not a pre-built string: RestTemplate reports the string it is given as the
+            // uri tag of its client metrics, and this one holds a customer's address and our API key.
+            String responseBody = restTemplate.getForObject(GEOCODING_URL, String.class,
+                    rawAddress, googleMapsProperties.getApiKey());
             JsonNode root = objectMapper.readTree(responseBody);
 
             String status = root.get("status").asText();

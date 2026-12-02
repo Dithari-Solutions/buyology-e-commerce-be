@@ -26,7 +26,9 @@ public class AdminSpecCodeController {
     }
 
     @Operation(summary = "List all spec codes")
-    @PreAuthorize("hasRole('SUPERADMIN') or hasAuthority('product:spec:read') or @rbacPolicy.legacyAdmin()")
+    // The supplier product form builds its spec pickers from this, so whoever may submit one may read it.
+    @PreAuthorize("hasRole('SUPERADMIN') or hasAuthority('product:spec:read') "
+            + "or hasAuthority('supplier:product:create') or @rbacPolicy.legacyAdmin()")
     @GetMapping
     public ResponseEntity<ApiResponse<List<SpecCodeResponse>>> list() {
         return specCodeService.list();

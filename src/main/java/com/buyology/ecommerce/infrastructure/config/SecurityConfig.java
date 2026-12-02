@@ -3,6 +3,9 @@ package com.buyology.ecommerce.infrastructure.config;
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
 import com.buyology.ecommerce.auth.service.TokenService;
 import com.buyology.ecommerce.infrastructure.filter.JwtAuthenticationFilter;
+import com.buyology.ecommerce.infrastructure.filter.MonitorTokenFilter;
+import com.buyology.ecommerce.monitor.MonitorAuthentication;
+import com.buyology.ecommerce.monitor.MonitorToken;
 import com.buyology.ecommerce.role.repository.RolePermissionRepository;
 import com.buyology.ecommerce.role.repository.UserPermissionRepository;
 import com.buyology.ecommerce.role.repository.UserRoleRepository;
@@ -12,6 +15,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.web.cors.CorsConfiguration;
@@ -62,11 +66,25 @@ public class SecurityConfig {
                 userPermissionRepository);
     }
 
+    /**
+     * Sentinel's monitor token. Declared here rather than scanned, so every context that loads the
+     * security rules also refuses a short {@code MONITOR_TOKEN} at start-up.
+     */
     @Bean
-    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+    public MonitorToken monitorToken(@Value("${app.monitor.token:}") String token) {
+        return new MonitorToken(token);
+    }
+
+    @Bean
+    public SecurityFilterChain securityFilterChain(HttpSecurity http, MonitorToken monitorToken) throws Exception {
         http
                 .csrf(csrf -> csrf.disable())
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
+                // Sign-in is a bearer token on every request, so no server session is ever needed. Without
+                // this, every refused anonymous request saved itself in a new HttpSession for a login page
+                // this API does not have, and answered with a JSESSIONID that lived 30 minutes in memory.
+                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .requestCache(cache -> cache.disable())
                 .headers(headers -> headers
                         .contentTypeOptions(c -> {})
                         .frameOptions(f -> f.deny())
@@ -87,6 +105,8 @@ public class SecurityConfig {
                                 + "form-action 'self'"))
                 )
                 .addFilterBefore(jwtAuthenticationFilter(), UsernamePasswordAuthenticationFilter.class)
+                // Not a bean, so it runs in this chain only and never as a second servlet filter.
+                .addFilterBefore(new MonitorTokenFilter(monitorToken), JwtAuthenticationFilter.class)
                 .authorizeHttpRequests(auth -> auth
                         // Allow access to Swagger endpoints
                         .requestMatchers(
@@ -97,10 +117,23 @@ public class SecurityConfig {
                         ).permitAll()
                         // Allow static resources
                         .requestMatchers("/story/**", "/product/**", "/review/**", "/store/**", "/user/**", "/css/**", "/js/**", "/images/**").permitAll()
-                        // Health probes (k8s/load-balancer) + Prometheus scrape — no auth.
-                        // Metrics are low-sensitivity; restrict /actuator/prometheus at the
-                        // network layer in prod.
-                        .requestMatchers("/actuator/health/**", "/actuator/health", "/actuator/prometheus").permitAll()
+                        // Health probes (Docker, HAProxy, the deploy gate): public. Each component's
+                        // status goes to the monitor alone (show-components=when-authorized,
+                        // roles=MONITOR) and details to nobody, so an anonymous caller still sees
+                        // only the overall status.
+                        .requestMatchers("/actuator/health/**", "/actuator/health").permitAll()
+                        // Metrics: superadmins, and Sentinel's collector with the monitor token.
+                        // Metrics are not low-sensitivity: their labels published customers' Google ID
+                        // tokens while this page was open. ROLE_ADMIN is too wide for that, because
+                        // every staff account on a system role holds it.
+                        .requestMatchers("/actuator/prometheus").hasAnyRole("SUPERADMIN", MonitorAuthentication.ROLE)
+                        // Everything else here is superadmin-only. Matching /actuator/** rather than
+                        // each path means a trailing slash or a newly exposed endpoint fails closed.
+                        .requestMatchers("/actuator/**").hasRole("SUPERADMIN")
+                        // Sentinel's feed. Nothing else lives under /internal/, and anything added
+                        // there later is refused until it is given a rule of its own.
+                        .requestMatchers("/internal/monitor/**").hasRole(MonitorAuthentication.ROLE)
+                        .requestMatchers("/internal/**").denyAll()
                         // WebSocket/SockJS handshake — authentication happens at the STOMP
                         // CONNECT frame (JWT), not at the HTTP handshake.
                         .requestMatchers("/ws/**", "/ws-native/**").permitAll()
@@ -166,9 +199,13 @@ public class SecurityConfig {
                         // Redirect-confirm fallback — HMAC-authenticated, must work even
                         // after the shopper's JWT expires during the 3-D Secure step
                         .requestMatchers("/api/payments/confirm-redirect").permitAll()
-                        // Quiqup delivery webhook (STAGING test module) — Quiqup POSTs callbacks
-                        // here without a JWT. Only logs events; never mutates a real order.
+                        // Quiqup delivery webhook — Quiqup POSTs callbacks here without a JWT. With
+                        // dispatch on a delivery moves real orders, so the controller's signature
+                        // check is all that stands between this line and a customer's order.
                         .requestMatchers("/api/quiqup/webhook").permitAll()
+                        // Stripe's webhook for distributor card payments. Stripe calls it without a JWT; the
+                        // Stripe-Signature HMAC checked in DistributorStripeService is what authenticates it.
+                        .requestMatchers(org.springframework.http.HttpMethod.POST, "/api/payments/stripe/webhook").permitAll()
                         // All other payment endpoints require authentication; ownership /
                         // role checks are enforced at the method/service layer.
                         .requestMatchers("/api/payments/**").authenticated()
@@ -179,6 +216,11 @@ public class SecurityConfig {
                         .requestMatchers("/api/supplier/auth/**").permitAll()
                         // B2B membership password-setup endpoints are public (token-gated)
                         .requestMatchers("/api/membership/auth/**").permitAll()
+                        // Distributor dashboard sign-in and invite (set-password) steps: public, throttled in
+                        // the credential tier. Everything else under /api/distributor needs a distributor
+                        // session, and DistributorAccess checks the member, company and role on every call.
+                        .requestMatchers("/api/distributor/auth/**").permitAll()
+                        .requestMatchers("/api/distributor/**").authenticated()
                         // B2B membership application is submitted from the public sign-up flow
                         // (no login). The applicant sets their password here; the account is
                         // only activated once an admin approves. Contact email + phone are still
@@ -225,7 +267,7 @@ public class SecurityConfig {
      * code change — which is the point, and the tradeoff to remember before adding anything that is
      * not ours. Third-party or short-lived origins still belong in the env var.
      */
-    static final List<String> BUILT_IN_ALLOWED_ORIGINS = List.of(
+    public static final List<String> BUILT_IN_ALLOWED_ORIGINS = List.of(
             // The shop itself. Every browser call a customer makes — catalogue, cart, checkout —
             // comes from here, so this is the origin whose loss is most expensive and the one the
             // guarantee is really for.
@@ -250,10 +292,11 @@ public class SecurityConfig {
      * The effective allowlist: whatever the environment configured, plus {@link
      * #BUILT_IN_ALLOWED_ORIGINS}, in that order and without duplicates.
      *
-     * <p>Package-private and static so {@code SecurityConfigCorsTest} can pin it without standing
-     * up the whole filter chain.
+     * <p>Static so {@code SecurityConfigCorsTest} can pin it without standing up the whole filter
+     * chain, and public so the WebSocket endpoints can hold to the same list, and because a payment's
+     * return page may only be one of these origins.
      */
-    static List<String> resolveAllowedOrigins(String configuredCsv) {
+    public static List<String> resolveAllowedOrigins(String configuredCsv) {
         // Normalise the null before splitting, not inside the split: a ternary whose branches are
         // String and String[] resolves to their least upper bound, which Arrays.stream cannot take.
         String csv = configuredCsv == null ? "" : configuredCsv;
@@ -323,7 +366,9 @@ public class SecurityConfig {
         configuration.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
         configuration.setAllowedHeaders(List.of(
                 "Authorization", "Content-Type", "Accept", "Origin",
-                "X-Auth-Credential-Id", "X-Client-Type", "X-Requested-With"));
+                "X-Auth-Credential-Id", "X-Client-Type", "X-Requested-With",
+                // The partner forms' Cloudflare Turnstile token (PartnershipController).
+                "X-Turnstile-Token"));
         configuration.setExposedHeaders(List.of("Authorization", "Set-Cookie"));
         configuration.setAllowCredentials(true);
         configuration.setMaxAge(3600L);

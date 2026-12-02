@@ -17,7 +17,9 @@ import software.amazon.awssdk.services.s3.presigner.model.PutObjectPresignReques
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -26,7 +28,7 @@ import java.util.stream.Collectors;
 @Service
 public class ContaboObjectService {
 
-    // Object-key prefixes whose images we brand with the Buyology watermark.
+    // Object-key prefixes whose images we brand with the (Dithari) watermark.
     // ONLY product catalog images are watermarked. Story, banner, news (marketing/
     // editorial) and users/ (avatars), refunds/ (evidence), documents (licenses)
     // must NOT be altered.
@@ -46,6 +48,32 @@ public class ContaboObjectService {
      */
     private static final List<String> CACHEABLE_PREFIXES =
             List.of("products/", "banners/", "stories/", "news/");
+
+    /**
+     * Prefixes holding one person's or one business's files. Nothing a courier hands us belongs
+     * under any of these, whatever else it may be.
+     */
+    private static final List<String> PRIVATE_FILE_PREFIXES = List.of(
+            "documents/", "suppliers/", "refunds/", "support/", "sell-requests/", "repairs/",
+            "b2b-requests/", "users/", "revenue-exports/", "distributor-proofs/");
+
+    /**
+     * What a signed link to a private file is served as, going by its key.
+     *
+     * <p>Uploads used to be stored under whatever type the client declared, so old objects can still
+     * say text/html, and a signed link would then render them as a page on a Buyology hostname. The
+     * signature therefore carries the type, overriding what is stored, and these are the ones a
+     * browser only ever shows as a picture or a document. Anything else, SVG and HTML included, is
+     * signed as a download instead. This is an override rather than attachment on every private
+     * link because the website and dashboard both open these photos in a new tab from their
+     * thumbnails, and a download there would be a step backwards for customers and staff alike.
+     */
+    private static final Map<String, String> INLINE_SAFE_TYPES = Map.ofEntries(
+            Map.entry("jpg", "image/jpeg"), Map.entry("jpeg", "image/jpeg"), Map.entry("jfif", "image/jpeg"),
+            Map.entry("png", "image/png"), Map.entry("gif", "image/gif"), Map.entry("webp", "image/webp"),
+            Map.entry("heic", "image/heic"), Map.entry("heif", "image/heif"), Map.entry("avif", "image/avif"),
+            Map.entry("bmp", "image/bmp"), Map.entry("tif", "image/tiff"), Map.entry("tiff", "image/tiff"),
+            Map.entry("pdf", "application/pdf"));
 
     // Presigned GET URLs are signed with the current timestamp, so a fresh call
     // produces a DIFFERENT URL for the same object every time — which busts the
@@ -108,23 +136,32 @@ public class ContaboObjectService {
      * Path format: products/{uuid}/{filename}
      *
      * Catalog/marketing images (see {@link #WATERMARK_PREFIXES}) are stamped with
-     * the Buyology logo before upload. If watermarking changes the format (e.g.
+     * the Dithari logo before upload. If watermarking changes the format (e.g.
      * WebP→PNG) the returned key's extension is updated to match, so callers that
      * persist the returned key stay consistent. Watermarking fails open: any issue
      * uploads the original bytes unchanged.
      */
     public String uploadFile(String key, MultipartFile file) {
+        return uploadFile(key, file, file.getContentType());
+    }
+
+    /**
+     * As {@link #uploadFile(String, MultipartFile)}, stored under {@code contentType} instead of
+     * whatever the client declared. Customer files come through here, with the type decided from
+     * their bytes by {@code FileValidationUtils.inspectCustomerImage}.
+     */
+    public String uploadFile(String key, MultipartFile file, String contentType) {
         try {
-            if (shouldWatermark(key, file.getContentType())) {
+            if (shouldWatermark(key, contentType)) {
                 byte[] original = file.getBytes();
-                var watermarked = watermarkService.apply(original, file.getContentType());
+                var watermarked = watermarkService.apply(original, contentType);
                 if (watermarked.isPresent()) {
                     String finalKey = withExtension(key, watermarked.get().extension());
                     putBytes(finalKey, watermarked.get().bytes(), watermarked.get().contentType());
                     return finalKey;
                 }
                 // Not processed (unsupported format / decode failure) — upload as-is.
-                putBytes(key, original, file.getContentType());
+                putBytes(key, original, contentType);
                 return key;
             }
 
@@ -133,7 +170,7 @@ public class ContaboObjectService {
             PutObjectRequest putObjectRequest = PutObjectRequest.builder()
                     .bucket(properties.getBucketName())
                     .key(key)
-                    .contentType(file.getContentType())
+                    .contentType(contentType)
                     .build();
 
             s3Client.putObject(putObjectRequest, RequestBody.fromInputStream(file.getInputStream(), file.getSize()));
@@ -249,12 +286,83 @@ public class ContaboObjectService {
 
     /**
      * Generates a presigned URL for a given S3 key or existing full URL.
+     *
+     * <p>This signs whatever it is handed, so it is for keys the server chose. A stored value a client
+     * could have shaped goes through {@link #getPresignedUrlsUnder} or
+     * {@link #getPresignedCourierUrl} instead.
      */
     public String getPresignedUrl(String key) {
         if (key == null || key.isBlank()) {
             return null;
         }
+        String cleanKey = objectKeyOf(key);
+        return cleanKey == null ? key : signKey(cleanKey); // null: an external URL, returned as is
+    }
 
+    /**
+     * Signs the entries of a stored newline-joined key list, keeping only those under {@code prefix}.
+     *
+     * <p>Sell, repair and support requests keep their photo keys in one newline-joined column, and
+     * those keys used to end in the client's own file name. A name containing a line feed therefore
+     * split into a second entry of the customer's choosing, and it was signed along with the first:
+     * a two-hour link to any trade licence or refund photo whose key they knew, or an external URL
+     * loading in a staff browser. New keys are generated, but the rows already written stay, so the
+     * reader has to hold the line too. Every real entry sits under the one prefix its service writes,
+     * which is what makes the check safe for old records.
+     */
+    public List<String> getPresignedUrlsUnder(String prefix, String storedKeys) {
+        List<String> urls = new ArrayList<>();
+        if (storedKeys == null || storedKeys.isBlank()) {
+            return urls;
+        }
+        for (String entry : storedKeys.split("\n")) {
+            if (entry.isBlank()) continue;
+            String cleanKey = objectKeyOf(entry.trim());
+            if (cleanKey != null && isKeyUnder(cleanKey, prefix)) {
+                urls.add(signKey(cleanKey));
+            } else {
+                log.warn("Refused to sign a stored entry outside {}", prefix);
+            }
+        }
+        return urls;
+    }
+
+    /** True when {@code key} really sits under {@code prefix}: no walking out of it with "..". */
+    public static boolean isKeyUnder(String key, String prefix) {
+        if (key == null || !key.startsWith(prefix)) {
+            return false;
+        }
+        for (String segment : key.split("/")) {
+            if (segment.equals("..") || segment.equals(".")) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Signs a proof-photo value supplied by a courier or the courier service.
+     *
+     * <p>The value arrives over the wire and the format of honest ones is not known here, because the
+     * courier service keeps its own conventions. So this cannot insist on a prefix without risking
+     * blanking real proof photos. What it can do is refuse the prefixes that hold other people's
+     * files, which is the part that mattered: any key the sender knew came back as a signed link.
+     */
+    public String getPresignedCourierUrl(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        String cleanKey = objectKeyOf(value);
+        if (cleanKey == null) {
+            return value; // An external URL, returned as is
+        }
+        if (PRIVATE_FILE_PREFIXES.stream().anyMatch(cleanKey::startsWith)) {
+            log.warn("Refused to sign a courier proof value under a private prefix");
+            return null;
+        }
+        return signKey(cleanKey);
+    }
+
+    /** The object key behind a stored key or full URL, or null when the URL is not ours. */
+    private String objectKeyOf(String key) {
         // If it's already a full URL, extract the path/key part
         String cleanKey = key;
         if (key.startsWith("http")) {
@@ -272,7 +380,7 @@ public class ContaboObjectService {
                     cleanKey = cleanKey.substring(1);
                 }
             } else {
-                return key; // External URL, return as is
+                return null;
             }
         }
 
@@ -281,12 +389,15 @@ public class ContaboObjectService {
         if (queryIdx != -1) {
             cleanKey = cleanKey.substring(0, queryIdx);
         }
+        return cleanKey;
+    }
 
+    private String signKey(String cleanKey) {
         // Public catalogue and editorial imagery gets the long-lived, cacheable URL. Private
         // assets (avatars, refund evidence, licences, support attachments) do not: they are seen
         // by one person, so a stable URL buys nothing, and a leaked one would stay valid.
         if (!isPubliclyCacheable(cleanKey)) {
-            return presignGet(cleanKey, null, Duration.ofHours(2));
+            return presignPrivate(cleanKey);
         }
 
         final String productKey = cleanKey;
@@ -388,10 +499,65 @@ public class ContaboObjectService {
         if (cacheControl != null) {
             getObjectRequest.responseCacheControl(cacheControl);
         }
+        return presignGet(getObjectRequest.build(), signatureTtl);
+    }
 
+    /**
+     * A link to a private file that lasts only {@code ttl} (capped at two hours), signed like every other
+     * private file. For distributor bank-transfer proofs, which are payment documents: a forwarded link
+     * should stop working within minutes.
+     */
+    public String getShortLivedPrivateUrl(String key, Duration ttl) {
+        if (key == null || key.isBlank()) {
+            return null;
+        }
+        String cleanKey = objectKeyOf(key);
+        if (cleanKey == null) {
+            return null;
+        }
+        Duration capped = ttl == null || ttl.isNegative() || ttl.isZero() || ttl.compareTo(Duration.ofHours(2)) > 0
+                ? Duration.ofHours(2) : ttl;
+        GetObjectRequest.Builder getObjectRequest = GetObjectRequest.builder()
+                .bucket(properties.getBucketName())
+                .key(cleanKey);
+        String inlineType = inlineSafeType(cleanKey);
+        if (inlineType != null) {
+            getObjectRequest.responseContentType(inlineType);
+        } else {
+            getObjectRequest.responseContentDisposition("attachment");
+        }
+        return presignGet(getObjectRequest.build(), capped);
+    }
+
+    /** Signs a private file so it can only ever arrive as a picture, a PDF or a download. */
+    private String presignPrivate(String cleanKey) {
+        GetObjectRequest.Builder getObjectRequest = GetObjectRequest.builder()
+                .bucket(properties.getBucketName())
+                .key(cleanKey);
+        String inlineType = inlineSafeType(cleanKey);
+        if (inlineType != null) {
+            getObjectRequest.responseContentType(inlineType);
+        } else {
+            getObjectRequest.responseContentDisposition("attachment");
+        }
+        return presignGet(getObjectRequest.build(), Duration.ofHours(2));
+    }
+
+    private static String inlineSafeType(String key) {
+        int slash = key.lastIndexOf('/');
+        int dot = key.lastIndexOf('.');
+        if (dot <= slash) {
+            // Order proofs used to be written with no extension. They are photos, and customers open
+            // them from their order page, so they keep opening rather than turn into downloads.
+            return key.startsWith("orders/") ? "image/jpeg" : null;
+        }
+        return INLINE_SAFE_TYPES.get(key.substring(dot + 1).toLowerCase(Locale.ROOT));
+    }
+
+    private String presignGet(GetObjectRequest getObjectRequest, Duration signatureTtl) {
         GetObjectPresignRequest presignRequest = GetObjectPresignRequest.builder()
                 .signatureDuration(signatureTtl)
-                .getObjectRequest(getObjectRequest.build())
+                .getObjectRequest(getObjectRequest)
                 .build();
 
         // Every browser-facing image URL comes from here, so this is the single place the CDN

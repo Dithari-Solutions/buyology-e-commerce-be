@@ -2,6 +2,9 @@ package com.buyology.ecommerce.role.service;
 
 import com.buyology.ecommerce.auth.domain.AuthCredentials;
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
+import com.buyology.ecommerce.common.audit.AuditActions;
+import com.buyology.ecommerce.common.audit.AuditDetails;
+import com.buyology.ecommerce.common.audit.AuditService;
 import com.buyology.ecommerce.common.response.ApiResponse;
 import com.buyology.ecommerce.role.domain.Permission;
 import com.buyology.ecommerce.role.domain.Role;
@@ -53,6 +56,7 @@ public class RoleService {
     private final UserRoleRepository userRoleRepository;
     private final UserRepository userRepository;
     private final AuthCredentialRepository authCredentialRepository;
+    private final AuditService auditService;
 
     public RoleService(
             RoleRepository roleRepository,
@@ -60,13 +64,15 @@ public class RoleService {
             RolePermissionRepository rolePermissionRepository,
             UserRoleRepository userRoleRepository,
             UserRepository userRepository,
-            AuthCredentialRepository authCredentialRepository) {
+            AuthCredentialRepository authCredentialRepository,
+            AuditService auditService) {
         this.roleRepository = roleRepository;
         this.permissionRepository = permissionRepository;
         this.rolePermissionRepository = rolePermissionRepository;
         this.userRoleRepository = userRoleRepository;
         this.userRepository = userRepository;
         this.authCredentialRepository = authCredentialRepository;
+        this.auditService = auditService;
     }
 
     /** Every role with its permission codes and holder count, batched into three queries. */
@@ -272,10 +278,12 @@ public class RoleService {
             permissions.put(permissionId, permission);
         }
 
+        List<String> changes = new ArrayList<>();
         for (RolePermission rp : rolePermissionRepository.findByIdRoleId(roleId)) {
             UUID permissionId = rp.getId().getPermissionId();
             if (!desired.contains(permissionId)) {
                 rolePermissionRepository.deleteByIdRoleIdAndIdPermissionId(roleId, permissionId);
+                changes.add("-" + (rp.getPermission() != null ? rp.getPermission().getCode() : permissionId));
             }
         }
         for (UUID permissionId : desired) {
@@ -285,6 +293,7 @@ public class RoleService {
                 rp.setRole(role);
                 rp.setPermission(permissions.get(permissionId));
                 rolePermissionRepository.save(rp);
+                changes.add("+" + permissions.get(permissionId).getCode());
             }
         }
 
@@ -294,8 +303,12 @@ public class RoleService {
                 .toList();
         log.info("Role {} permissions set to {}", role.getName(), codes);
 
+        long holders = userRoleRepository.countByIdRoleId(roleId);
+        if (!changes.isEmpty()) {
+            auditRolePermissions(roleId, role, AuditDetails.names(changes), holders);
+        }
         return ApiResponse.success(
-                RoleResponse.from(role, codes, userRoleRepository.countByIdRoleId(roleId)),
+                RoleResponse.from(role, codes, holders),
                 "Role permissions updated successfully");
     }
 
@@ -321,6 +334,7 @@ public class RoleService {
         rolePermission.setPermission(permission);
 
         rolePermissionRepository.save(rolePermission);
+        auditRolePermissions(roleId, role, "+" + permission.getCode(), userRoleRepository.countByIdRoleId(roleId));
         return ApiResponse.success(null, "Permission added to role successfully");
     }
 
@@ -342,7 +356,19 @@ public class RoleService {
         }
 
         rolePermissionRepository.deleteByIdRoleIdAndIdPermissionId(roleId, permissionId);
+        String code = permissionRepository.findById(permissionId).map(Permission::getCode).orElse(permissionId.toString());
+        auditRolePermissions(roleId, role, "-" + code, userRoleRepository.countByIdRoleId(roleId));
         return ApiResponse.success(null, "Permission removed from role successfully");
+    }
+
+    /**
+     * A role's grants changed, which changes every holder at once, so Sentinel hears of it as well as of
+     * changes to one account. {@code change} lists the codes as {@code +code} and {@code -code}.
+     */
+    private void auditRolePermissions(UUID roleId, Role role, String change, long holders) {
+        auditService.logSuccess(AuditActions.ROLE_PERMISSION_CHANGE, AuditActions.ROLES, roleId.toString(),
+                AuditDetails.of(AuditDetails.ROLE, role.getName(), AuditDetails.PERMISSION, change,
+                        AuditDetails.COUNT, holders));
     }
 
     // =====================

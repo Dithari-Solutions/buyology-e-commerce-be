@@ -43,6 +43,8 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
 
     Optional<Order> findByIdAndUserId(UUID id, UUID userId);
 
+    boolean existsByIdAndUserId(UUID id, UUID userId);
+
     Optional<Order> findByDeliveryOrderId(UUID deliveryOrderId);
 
     // Idempotency for createOrder: detect an order already produced from this cart so a
@@ -248,15 +250,14 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
     Optional<Order> findByQuiqupOrderId(String quiqupOrderId);
 
     /**
-     * Orders whose id starts with the given lowercase hex prefix.
+     * Orders whose id falls in a range, which is what a "BUY-XXXXXXXX" reference names.
      *
-     * <p>Only for resolving the "BUY-XXXXXXXX" reference we hand Quiqup, which carries the first
-     * eight characters of the order id. Native because the cast is Postgres-specific, and returning
-     * a list rather than one row on purpose: the caller treats an ambiguous prefix as no match
-     * instead of moving whichever order happened to sort first.
+     * <p>Only for resolving the reference we hand Quiqup, which carries the first eight characters
+     * of the order id. A range rather than a text match: it uses the primary key, and a value from
+     * outside cannot widen it. Returning a list on purpose: the caller treats an ambiguous prefix as
+     * no match instead of moving whichever order happened to sort first.
      */
-    @Query(value = "SELECT * FROM orders WHERE CAST(id AS text) LIKE :prefix || '%'", nativeQuery = true)
-    List<Order> findByIdPrefix(@Param("prefix") String prefix);
+    List<Order> findByIdBetween(UUID first, UUID last);
 
     // ── Trash ─────────────────────────────────────────────────────────────────
     // Every method here is a NATIVE query on purpose: the @SQLRestriction on Order hides deleted

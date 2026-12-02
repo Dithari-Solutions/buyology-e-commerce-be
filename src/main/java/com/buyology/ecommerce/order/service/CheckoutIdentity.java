@@ -1,6 +1,5 @@
 package com.buyology.ecommerce.order.service;
 
-import com.buyology.ecommerce.cart.domain.Cart;
 import com.buyology.ecommerce.cart.domain.CartItem;
 import com.buyology.ecommerce.order.domain.Order;
 import com.buyology.ecommerce.order.domain.OrderItem;
@@ -39,17 +38,21 @@ final class CheckoutIdentity {
      * fulfilment-deciding input. The double-tap this idempotency exists for passes trivially —
      * nothing changed. Any real change fails one clause, and the caller supersedes.
      *
-     * <p>The subtotal clause is only safe because re-pricing leaves {@code cart.totalPrice} alone once
-     * the money is captured (see {@code OrderService.CapturePhase}). While it did not, a sale starting
-     * during the payment window moved the cart's total, the order standing on that cart stopped matching
-     * on this very line, and it was superseded and rebuilt at the lower price — under a payment that had
-     * already taken the higher one.
+     * <p>The subtotal clause is only safe because re-pricing leaves the lines alone once the money is
+     * captured (see {@code OrderService.CapturePhase}). While it did not, a sale starting during the
+     * payment window moved the basket's total, the order standing on that cart stopped matching on this
+     * very line, and it was superseded and rebuilt at the lower price — under a payment that had already
+     * taken the higher one.
+     *
+     * @param subtotal what the current lines add up to, the figure a fresh order would be built from.
+     *                 Not {@code cart.totalPrice}: an order cut from a stored total that was wrong must
+     *                 stop matching here, or it is handed straight back at the wrong price.
      */
-    static boolean isSameCheckout(Order prior, Cart cart, List<CartItem> cartItems,
+    static boolean isSameCheckout(Order prior, BigDecimal subtotal, List<CartItem> cartItems,
                                   CreateOrderRequest req, OrderService.FulfilmentPlan plan,
                                   String currency, String orderCountryCode,
                                   OrderPaymentMethod paymentMethod) {
-        return eqMoney(prior.getSubtotal(), cart.getTotalPrice())              // the price base
+        return eqMoney(prior.getSubtotal(), subtotal)                          // the price base
                 && eqMoney(prior.getShippingFee(), plan.shippingFee())         // fee, post-downgrade
                 && prior.getPaymentMethod() == paymentMethod                   // card now, cash now?
                 && eqIgnoreCaseNullable(prior.getCurrency(), currency)         // what they pay in

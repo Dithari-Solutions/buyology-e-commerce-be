@@ -24,6 +24,7 @@ public class B2bMembershipLifecycleService {
 
     private static final Logger log = LoggerFactory.getLogger(B2bMembershipLifecycleService.class);
     private static final int TRASH_RETENTION_DAYS = 30;
+    private static final String SELF_FREEZE_PREFIX = "self:";
     private static final List<CreditUsage.Status> OUTSTANDING_STATUSES = List.of(
             CreditUsage.Status.OUTSTANDING, CreditUsage.Status.PARTIAL, CreditUsage.Status.OVERDUE);
 
@@ -44,7 +45,7 @@ public class B2bMembershipLifecycleService {
         if (userId == null) return ApiResponse.failure(HttpStatus.UNAUTHORIZED, "Not authenticated");
         B2bMembership m = membershipRepository.findByUserId(userId).orElse(null);
         if (m == null) return ApiResponse.failure(HttpStatus.NOT_FOUND, "No membership for this account");
-        return doFreeze(m, "self:" + userId);
+        return doFreeze(m, SELF_FREEZE_PREFIX + userId);
     }
 
     @Transactional
@@ -53,7 +54,13 @@ public class B2bMembershipLifecycleService {
         if (userId == null) return ApiResponse.failure(HttpStatus.UNAUTHORIZED, "Not authenticated");
         B2bMembership m = membershipRepository.findByUserId(userId).orElse(null);
         if (m == null) return ApiResponse.failure(HttpStatus.NOT_FOUND, "No membership");
-        return doUnfreeze(m, "self:" + userId);
+        // A freeze is the only stop on spending, so a member may undo only one they placed themselves.
+        // One placed by staff, or with no author on record, waits for staff.
+        if (m.getStatus() == MembershipStatus.SUSPENDED && !isSelfFreeze(m)) {
+            return ApiResponse.failure(HttpStatus.FORBIDDEN,
+                    "This membership was frozen by our team. Please contact support.");
+        }
+        return doUnfreeze(m, SELF_FREEZE_PREFIX + userId);
     }
 
     @Transactional
@@ -62,7 +69,7 @@ public class B2bMembershipLifecycleService {
         if (userId == null) return ApiResponse.failure(HttpStatus.UNAUTHORIZED, "Not authenticated");
         B2bMembership m = membershipRepository.findByUserId(userId).orElse(null);
         if (m == null) return ApiResponse.failure(HttpStatus.NOT_FOUND, "No membership");
-        return doSoftDelete(m, "self:" + userId);
+        return doSoftDelete(m, SELF_FREEZE_PREFIX + userId);
     }
 
     // ── Admin ──────────────────────────────────────────────────────────────
@@ -112,6 +119,13 @@ public class B2bMembershipLifecycleService {
             return ApiResponse.failure(HttpStatus.CONFLICT, "Membership is in trash; restore first");
         }
         if (m.getStatus() == MembershipStatus.SUSPENDED) {
+            // Staff freezing a member who froze themselves takes the freeze over, or the member could
+            // freeze first and then lift it.
+            if (isSelfFreeze(m) && !performedBy.startsWith(SELF_FREEZE_PREFIX)) {
+                m.setFrozenBy(performedBy);
+                membershipRepository.save(m);
+                log.info("Membership {} self-freeze taken over by {}", m.getId(), performedBy);
+            }
             return ApiResponse.success("already_frozen", "Already frozen");
         }
         m.setStatus(MembershipStatus.SUSPENDED);
@@ -120,6 +134,10 @@ public class B2bMembershipLifecycleService {
         membershipRepository.save(m);
         log.info("Membership {} frozen by {}", m.getId(), performedBy);
         return ApiResponse.success("frozen", "Membership frozen");
+    }
+
+    private static boolean isSelfFreeze(B2bMembership m) {
+        return m.getFrozenBy() != null && m.getFrozenBy().startsWith(SELF_FREEZE_PREFIX);
     }
 
     private ResponseEntity<ApiResponse<String>> doUnfreeze(B2bMembership m, String performedBy) {

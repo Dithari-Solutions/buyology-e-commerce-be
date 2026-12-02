@@ -200,10 +200,31 @@ class WarrantyCardServiceTest {
         assertEquals("2026-06-24", card.startDate());
         assertEquals("2027-06-24", card.endDate());
         assertEquals(12, card.durationMonths());
-        assertEquals("Buyology", card.soldBy());
+        assertEquals("Buyology", card.soldBy(), "a card from before the seller was stored keeps what it was issued with");
         assertNull(card.coverage(), "no coverage text configured, so the section is hidden");
         assertEquals("Dell Latitude 7420", card.product().name());
         assertEquals(List.of(new WarrantySpecLine("Memory", "16 GB")), card.product().specs());
+    }
+
+    @Test
+    void newCardsAreSoldByDithariAndCarryItFromTheStart() {
+        product(laptopId, 12);
+        laptopSnapshot();
+        Order order = order(OrderStatus.DELIVERED, Instant.parse("2026-11-29T09:00:00Z"), item(laptopId, 2));
+
+        service.issueForOrder(order.getId());
+
+        assertEquals(List.of("Dithari", "Dithari"), savedCards().stream().map(WarrantyCard::getSoldBy).toList());
+    }
+
+    @Test
+    void theLookupShowsWhatTheCardWasIssuedWith() {
+        storedCard("DTH-1111-2222-3333", LocalDate.of(2026, 11, 29), 12).setSoldBy("Dithari");
+        storedCard("DTH-4444-5555-6666", LocalDate.of(2026, 10, 24), 12).setSoldBy("Buyology");
+
+        assertEquals("Dithari", service.lookup("DTH-1111-2222-3333").soldBy());
+        assertEquals("Buyology", service.lookup("DTH-4444-5555-6666").soldBy(),
+                "an issued card is never rewritten by a later rebrand");
     }
 
     @Test

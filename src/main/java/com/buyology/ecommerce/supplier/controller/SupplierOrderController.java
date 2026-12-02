@@ -55,7 +55,8 @@ public class SupplierOrderController {
 
     /**
      * Supplier advances the status of one of their own orders
-     * (PACKAGING → IN_COURIER → IN_TRANSIT → DELIVERED). Cancel/fail stay with admins.
+     * (PACKAGING → IN_COURIER → IN_TRANSIT → DELIVERED). Cancel/fail stay with admins, and
+     * a basket that also holds someone else's lines is moved by staff.
      */
     @PatchMapping("/{orderId}/status")
     @PreAuthorize("hasRole('SUPPLIER')")

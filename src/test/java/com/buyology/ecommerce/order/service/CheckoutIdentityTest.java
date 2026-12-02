@@ -108,7 +108,7 @@ class CheckoutIdentityTest {
     private static boolean same(Order prior, OrderService.FulfilmentPlan plan, String coupon,
                                 OrderPaymentMethod paymentMethod) {
         return CheckoutIdentity.isSameCheckout(
-                prior, cart(), basket(), req(coupon), plan, "AED", "UAE", paymentMethod);
+                prior, cart().getTotalPrice(), basket(), req(coupon), plan, "AED", "UAE", paymentMethod);
     }
 
     // ── the double-tap must still reuse ──────────────────────────────────────
@@ -157,7 +157,8 @@ class CheckoutIdentityTest {
                 cartItem(PRODUCT, VARIANT, STORE, 2, "100.00"));
 
         assertTrue(CheckoutIdentity.isSameCheckout(
-                o, c, reversed, req(null), deliveryPlan(), "AED", "UAE", OrderPaymentMethod.ONLINE));
+                o, c.getTotalPrice(), reversed, req(null), deliveryPlan(), "AED", "UAE",
+                OrderPaymentMethod.ONLINE));
     }
 
     // ── everything the customer can change must supersede ────────────────────

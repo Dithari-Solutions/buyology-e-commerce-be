@@ -3,12 +3,13 @@ package com.buyology.ecommerce.common.utils;
 import com.buyology.ecommerce.common.exception.FileValidationException;
 import org.springframework.web.multipart.MultipartFile;
 
-import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -31,6 +32,19 @@ public class FileValidationUtils {
     private static final long SUPPLIER_PRODUCT_MAX_BYTES = 5L * 1024 * 1024; // 5 MB
     private static final int SUPPLIER_PRODUCT_MAX_IMAGES = 8;
     private static final double MIN_TRANSPARENT_PIXEL_RATIO = 0.01; // 1%
+
+    /**
+     * Per-file ceiling for customer photos. Set from the phones, not from the website's own 10 MB:
+     * the app sets no limit on most of these forms, and a 200-megapixel shot runs to tens of megabytes.
+     */
+    private static final long CUSTOMER_IMAGE_MAX_BYTES = 64L * 1024 * 1024;
+    private static final int CUSTOMER_IMAGE_HEADER_BYTES = 512;
+
+    // ISO-BMFF brands that mean a still image. Anything else in that container is a video.
+    private static final Set<String> HEIC_BRANDS =
+            Set.of("heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs");
+    private static final Set<String> AVIF_BRANDS = Set.of("avif", "avis");
+    private static final Set<String> HEIF_BRANDS = Set.of("mif1", "mif2", "msf1");
 
     private static final List<String> MALICIOUS_SIGNATURES = List.of(
             "<?php",
@@ -77,6 +91,87 @@ public class FileValidationUtils {
      */
     public static void validateMedia(MultipartFile file) {
         validate(file, true);
+    }
+
+    /**
+     * What a customer's photo really is, decided from its bytes.
+     *
+     * @param contentType the type to store it under; never the one the client declared
+     * @param extension   the extension for a generated file name, without the dot
+     */
+    public record CustomerImage(String contentType, String extension) {
+    }
+
+    /**
+     * The check every customer photo goes through: refund, repair, sell and support evidence,
+     * avatars, B2B product requests and order proofs. Size cap, then the file's own leading bytes.
+     *
+     * <p>Whatever the client said is ignored, the name as much as the type. Those were stored as
+     * given and came back on a signed link from a Buyology hostname, so "text/html" made a page out
+     * of anyone's upload. Storing the returned type under a generated name closes that whatever the
+     * bytes go on to contain, which is why this stops at the file's signature and does not run the
+     * script scan: that scan reads binary as text, so a photo whose metadata says "python" would be
+     * refused for nothing.
+     *
+     * <p>Wider than {@link #validateImage} on purpose. Forms here accept {@code image/*} and the app
+     * sends what the camera shot, so iPhone HEIC has to pass, and so do the other formats a person
+     * can pick, even though nothing here can decode HEIC. SVG does not pass: it is a script
+     * container, and no camera makes one.
+     *
+     * @throws FileValidationException if the file is too big or is not a photo format
+     */
+    public static CustomerImage inspectCustomerImage(MultipartFile file) {
+        if (file == null || file.isEmpty()) {
+            throw new FileValidationException("Empty image upload");
+        }
+        if (file.getSize() > CUSTOMER_IMAGE_MAX_BYTES) {
+            throw new FileValidationException("Each image must be 64 MB or smaller.");
+        }
+        byte[] header;
+        try (InputStream is = file.getInputStream()) {
+            header = is.readNBytes(CUSTOMER_IMAGE_HEADER_BYTES);
+        } catch (IOException e) {
+            throw new FileValidationException("Failed to read file for validation");
+        }
+        CustomerImage image = sniffCustomerImage(header);
+        if (image == null) {
+            throw new FileValidationException("Please upload a photo (JPEG, PNG, WebP, GIF or HEIC).");
+        }
+        try (InputStream is = file.getInputStream()) {
+            BoundedImageReader.requireWithinPixelCap(is);
+        } catch (IOException e) {
+            throw new FileValidationException("Failed to read file for validation");
+        }
+        return image;
+    }
+
+    private static CustomerImage sniffCustomerImage(byte[] h) {
+        if (isJpeg(h)) return new CustomerImage("image/jpeg", "jpg");
+        if (isPng(h)) return new CustomerImage("image/png", "png");
+        if (isGif(h)) return new CustomerImage("image/gif", "gif");
+        if (isWebp(h)) return new CustomerImage("image/webp", "webp");
+        if (isBmp(h)) return new CustomerImage("image/bmp", "bmp");
+        if (isTiff(h)) return new CustomerImage("image/tiff", "tif");
+        return isMp4(h) ? sniffIsoImage(h) : null;
+    }
+
+    /**
+     * HEIC, HEIF and AVIF share MP4's container, so the signature alone says nothing: the brands in
+     * the ftyp box are what separate a photo from a clip. The major brand is not enough either,
+     * because some Android encoders write the generic mif1 there and list heic after it.
+     */
+    private static CustomerImage sniffIsoImage(byte[] h) {
+        long declared = ((h[0] & 0xFFL) << 24) | ((h[1] & 0xFFL) << 16) | ((h[2] & 0xFFL) << 8) | (h[3] & 0xFFL);
+        int end = declared >= 16 && declared <= h.length ? (int) declared : h.length;
+        Set<String> brands = new HashSet<>();
+        for (int offset = 8; offset + 4 <= end; offset += 4) {
+            if (offset == 12) continue; // the minor version, not a brand
+            brands.add(new String(h, offset, 4, StandardCharsets.ISO_8859_1));
+        }
+        if (brands.stream().anyMatch(HEIC_BRANDS::contains)) return new CustomerImage("image/heic", "heic");
+        if (brands.stream().anyMatch(AVIF_BRANDS::contains)) return new CustomerImage("image/avif", "avif");
+        if (brands.stream().anyMatch(HEIF_BRANDS::contains)) return new CustomerImage("image/heif", "heif");
+        return null;
     }
 
     private static void validate(MultipartFile file, boolean allowVideo) {
@@ -146,6 +241,10 @@ public class FileValidationUtils {
     private static boolean isPng(byte[] h)  { return startsWith(h, 0, 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A); }
     private static boolean isJpeg(byte[] h) { return startsWith(h, 0, 0xFF, 0xD8, 0xFF); }
     private static boolean isGif(byte[] h)  { return startsWith(h, 0, 0x47, 0x49, 0x46, 0x38); } // "GIF8"
+    private static boolean isBmp(byte[] h)  { return startsWith(h, 0, 0x42, 0x4D); } // "BM"
+    private static boolean isTiff(byte[] h) { // "II*\0" little-endian, "MM\0*" big-endian
+        return startsWith(h, 0, 0x49, 0x49, 0x2A, 0x00) || startsWith(h, 0, 0x4D, 0x4D, 0x00, 0x2A);
+    }
     private static boolean isMatroska(byte[] h) { return startsWith(h, 0, 0x1A, 0x45, 0xDF, 0xA3); } // mkv/webm
     // RIFF container: "RIFF" then 4 size bytes then the form type at offset 8.
     private static boolean isWebp(byte[] h) { return startsWith(h, 0, 0x52, 0x49, 0x46, 0x46) && startsWith(h, 8, 0x57, 0x45, 0x42, 0x50); } // WEBP
@@ -213,7 +312,7 @@ public class FileValidationUtils {
 
     private static void verifyHasTransparency(MultipartFile file) {
         try (InputStream is = file.getInputStream()) {
-            BufferedImage image = ImageIO.read(is);
+            BufferedImage image = BoundedImageReader.readForInspection(is);
             if (image == null) {
                 throw new FileValidationException("Invalid image file or corrupted content");
             }
@@ -275,8 +374,24 @@ public class FileValidationUtils {
         // Magic-byte check — do not trust the client-declared extension/MIME alone.
         if ("pdf".equals(extension)) {
             verifyPdfMagic(file);
-        } else if (!"webp".equals(extension)) {
+        } else if ("webp".equals(extension)) {
+            verifyWebpMagic(file);
+        } else {
+            // Before any decode: the bytes pick the reader, whatever the file calls itself.
+            verifyMediaMagic(file, false);
             verifyImageIntegrity(file);
+        }
+    }
+
+    // Stock ImageIO cannot be relied on for WebP, so this is the whole check there, and without it
+    // anything named .webp and labelled image/webp went through untouched.
+    private static void verifyWebpMagic(MultipartFile file) {
+        try (InputStream is = file.getInputStream()) {
+            if (!isWebp(is.readNBytes(16))) {
+                throw new FileValidationException("File is not a valid WebP image");
+            }
+        } catch (IOException e) {
+            throw new FileValidationException("Failed to verify document");
         }
     }
 
@@ -331,7 +446,7 @@ public class FileValidationUtils {
 
     private static void verifyImageIntegrity(MultipartFile file) {
         try (InputStream is = file.getInputStream()) {
-            BufferedImage image = ImageIO.read(is);
+            BufferedImage image = BoundedImageReader.readForInspection(is);
             if (image == null) {
                 throw new FileValidationException("Invalid image file or corrupted content");
             }

@@ -3,6 +3,7 @@ package com.buyology.ecommerce.customeremail.controller;
 import com.buyology.ecommerce.customeremail.service.CustomerEmailService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -27,6 +28,10 @@ public class EmailOptOutController {
 
     private final CustomerEmailService service;
 
+    /** The storefront "Back to Dithari" links to (app.web-base-url). */
+    @Value("${app.web-base-url:https://buyology.online}")
+    private String webBaseUrl = "https://buyology.online";
+
     public EmailOptOutController(CustomerEmailService service) {
         this.service = service;
     }
@@ -41,21 +46,29 @@ public class EmailOptOutController {
             ok = false;
         }
         String message = ok
-                ? "You have been unsubscribed. You will not receive marketing email from Buyology again."
+                ? "You have been unsubscribed. You will not receive marketing email from Dithari again."
                 : "That unsubscribe link is not valid. Please contact support if you keep receiving email.";
         return ResponseEntity.ok("""
                 <!doctype html><meta charset="utf-8">
                 <meta name="viewport" content="width=device-width,initial-scale=1">
-                <title>Buyology</title>
+                <title>Dithari</title>
+                <body style="margin:0;background:#fbf1dd">
                 <div style="font-family:system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1.5rem;
-                            line-height:1.6;color:#1a1626">
-                  <h1 style="font-size:1.35rem;margin:0 0 .75rem">Buyology</h1>
+                            line-height:1.6;color:#052e22">
+                  <h1 style="font-size:1.35rem;margin:0 0 .75rem;color:#084734">Dithari</h1>
                   <p>""" + message + """
                   </p>
                   <p style="margin-top:1.5rem">
-                    <a href="https://buyology.online" style="color:#402f75">Back to Buyology</a>
+                    <a href="{{STORE_URL}}" style="color:#084734">Back to Dithari</a>
                   </p>
                 </div>
-                """);
+                </body>
+                """.replace("{{STORE_URL}}", storeLink()));
+    }
+
+    /** The configured store address; anything but an http(s) URL falls back to the default. */
+    private String storeLink() {
+        String base = webBaseUrl == null ? "" : webBaseUrl.trim();
+        return base.matches("https?://[A-Za-z0-9.-]+(:\\d+)?/?") ? base : "https://buyology.online";
     }
 }

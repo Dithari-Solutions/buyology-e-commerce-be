@@ -5,19 +5,36 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  # Manual trigger, for applying a CONFIG change with no code change.
+  # Manual trigger, for applying a SETTINGS change with no code change.
   #
-  # Every repo variable below is read at run time and exported into the deploy shell, where compose
-  # substitutes it — so the values live only for the duration of a deploy. Changing a variable in the
-  # GitHub UI therefore does nothing until this workflow runs again, and a plain `docker compose
-  # restart` on the host resolves every one of them to the compose default instead (COD_ENABLED back
-  # to false, and so on). Without a dispatch trigger the only way to apply a variable change was to
-  # push a commit or re-run an old run, which is a poor fit for "turn cash on delivery on".
+  # The app's settings and secrets are not in GitHub: they are in one file on each web server,
+  # SERVER_ENV_FILE below (docs/ops/server-env.md, template deploy/backend.env.example). Editing that
+  # file changes nothing in the running container; the container gets the new values when it is
+  # recreated. Edit it identically on both servers, then run this workflow on main: it recreates each
+  # replica in turn behind the same preflights and health gate as a code deploy.
   workflow_dispatch:
 
 env:
   DEPLOY_PATH: /opt/buyology-ecommerce-be
+  # The settings file on each web server: owned by the deploy user, mode 600, folder mode 700,
+  # identical on both. Every compose call in the deploy script reads it with --env-file.
+  SERVER_ENV_FILE: /opt/buyology-ecommerce-be/secrets/backend.env
 
+# Read-only token for every job: nothing here writes to the repository, so a compromised step or
+# action gets no write access through GITHUB_TOKEN.
+permissions:
+  contents: read
+
+# One production deploy at a time. Two pushes close together used to deploy side by side, each rolling
+# the replicas on its own schedule. Queued, never cancelled: a cancelled deploy can stop half-way.
+concurrency:
+  group: production-deploy-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: false
+
+# Every action is pinned to a full commit SHA (the tag it was on in the comment). A tag can be moved to
+# other code by whoever controls that repository, and these steps hold the deploy key and the registry
+# credential (and reach the servers that hold every app secret).
+# To update one: git ls-remote --tags https://github.com/<owner>/<action>.git, then change SHA and comment.
 jobs:
 
   # ── Job 0: Run unit + Testcontainers integration tests ─────────────────────
@@ -28,12 +45,13 @@ jobs:
     # (run 44775997196). Before moving to 26.04: upgrade Testcontainers, or pass -Dapi.version=1.44
     # to the test JVM (JAVA_TOOL_OPTIONS), as the local Colima runs already do.
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '17'
@@ -51,14 +69,17 @@ jobs:
     # so clicking "Run workflow" ran the tests and then skipped both the build and the deploy — it
     # looked like a successful run and changed nothing on the server, which is the worst possible
     # failure for a button whose whole purpose is applying a config change.
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    # A manual run deploys only from main: the dispatch form lets anyone with write access pick any
+    # branch, and this job's output is what production runs.
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04  # same image as the tests; see the note on the test job
+    timeout-minutes: 30
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '17'
@@ -68,16 +89,16 @@ jobs:
         run: ./mvnw clean package -DskipTests
 
       - name: Log in to DockerHub
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           push: true
@@ -91,356 +112,395 @@ jobs:
   # max-parallel: 1 → deploy one replica at a time. While one is restarting,
   # HAProxy keeps serving from the other → zero downtime. It also prevents both
   # nodes racing on Hibernate ddl-auto during a first-time empty-DB boot.
+  # fail-fast: true → a build that failed on web-app-1 never reaches web-app-2,
+  # so a bad release costs one replica and not both.
   deploy:
     needs: build-and-push
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04  # same image as the tests; see the note on the test job
+    # Two replicas, each at most about 15 minutes (the SSH step's command_timeout).
+    timeout-minutes: 40
     strategy:
       max-parallel: 1
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
+          # fingerprint_secret: the host key's SHA256 fingerprint (ssh-keyscan -t ed25519 <host> | ssh-keygen -lf -).
+          # While that secret is missing the actions skip the host-key check, as they always have.
           - name: web-app-1
             host_secret: VPS_HOST_1
+            fingerprint_secret: VPS_HOST_1_FINGERPRINT
             wg_bind: "10.10.0.2"
           - name: web-app-2
             host_secret: VPS_HOST_2
+            fingerprint_secret: VPS_HOST_2_FINGERPRINT
             wg_bind: "10.10.0.3"
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Copy app compose to ${{ matrix.name }}
-        uses: appleboy/scp-action@v0.1.7
+      # Into a staging folder, not over the live file: the file the running container was created from
+      # has to survive until the preflights have passed, and it is what a rollback goes back to. The
+      # settings template travels with it, and scp keeps its folder, so it lands at
+      # incoming/deploy/backend.env.example: the preflight checks the server's settings file against it.
+      - name: Copy app compose and the settings template to ${{ matrix.name }}
+        uses: appleboy/scp-action@917f8b81dfc1ccd331fef9e2d61bdc6c8be94634 # v0.1.7
         with:
           host: ${{ secrets[matrix.host_secret] }}
+          # Refuses a server that is not the one we know, so a hijacked DNS name or address cannot
+          # receive the deploy key's session.
+          fingerprint: ${{ secrets[matrix.fingerprint_secret] }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
-          source: docker-compose.app.yml
-          target: ${{ env.DEPLOY_PATH }}
+          source: docker-compose.app.yml,deploy/backend.env.example
+          target: ${{ env.DEPLOY_PATH }}/incoming
 
+      # The app's settings and secrets are not sent from here. They are in one file on each server,
+      # SERVER_ENV_FILE above, and every compose call in the script reads it with --env-file. To change
+      # one: docs/ops/server-env.md. This step sends only what belongs to the deploy itself.
       - name: Deploy via SSH to ${{ matrix.name }}
-        uses: appleboy/ssh-action@v1.0.3
+        uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262 # v1.0.3
         env:
           IMAGE_TAG: sha-${{ github.sha }}
           WG_BIND_IP: ${{ matrix.wg_bind }}
+          # Emergencies only, and a repo VARIABLE so it needs no commit. 'true' skips the Postgres
+          # preflight and leaves a new container in place when the health gate fails, because a fix
+          # for a database outage can pass neither. A failed gate still fails the run, so web-app-2
+          # is not touched. Put it back to 'false' afterwards.
+          DEPLOY_SKIP_GATES: ${{ vars.DEPLOY_SKIP_GATES || 'false' }}
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
           DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
-          # ── Datastores (credentials only — hosts/db-name are baked into the compose) ──
-          DB_USERNAME: ${{ secrets.DB_USERNAME }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
-          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
-          RABBITMQ_USERNAME: ${{ secrets.RABBITMQ_USERNAME }}
-          RABBITMQ_PASSWORD: ${{ secrets.RABBITMQ_PASSWORD }}
-          # ── Schema / first-boot (repo VARIABLES, flip for empty-DB bootstrap) ──
-          HIBERNATE_DDL_AUTO: ${{ vars.HIBERNATE_DDL_AUTO || 'validate' }}
-          MFA_ENABLED: ${{ vars.MFA_ENABLED || 'false' }}
-          BOOTSTRAP_ADMIN_EMAIL: ${{ secrets.BOOTSTRAP_ADMIN_EMAIL }}
-          BOOTSTRAP_ADMIN_PASSWORD: ${{ secrets.BOOTSTRAP_ADMIN_PASSWORD }}
-          # ── Security ──
-          JWT_SECRET: ${{ secrets.JWT_SECRET }}
-          # Session lifetime. An admin entering products works for hours and every access-token
-          # expiry is a chance for the session to end instead of renew, so the access window is
-          # wide on purpose; the refresh window is what "stay signed in" actually means.
-          JWT_ACCESS_TOKEN_MINUTES: ${{ vars.JWT_ACCESS_TOKEN_MINUTES || '60' }}
-          JWT_REFRESH_TOKEN_DAYS: ${{ vars.JWT_REFRESH_TOKEN_DAYS || '30' }}
-          # Seconds a just-rotated refresh token is still honoured, so a client racing itself or
-          # retrying on a slow connection is not mistaken for a replay. 0 = strict single use.
-          JWT_REFRESH_REUSE_GRACE_SECONDS: ${{ vars.JWT_REFRESH_REUSE_GRACE_SECONDS || '120' }}
-          MFA_SECRET_ENCRYPTION_KEY: ${{ secrets.MFA_SECRET_ENCRYPTION_KEY }}
-          # ── App config ──
-          CORS_ALLOWED_ORIGINS: ${{ secrets.CORS_ALLOWED_ORIGINS }}
-          WEB_BASE_URL: ${{ secrets.WEB_BASE_URL }}
-          RATE_LIMIT_BYPASS_KEY: ${{ secrets.RATE_LIMIT_BYPASS_KEY }}
-          TRUST_FORWARDED_HEADERS: ${{ vars.TRUST_FORWARDED_HEADERS || 'false' }}
-          # Per-minute cap for one admin on /api/admin/** (0 = built-in 300).
-          ADMIN_RATE_LIMIT_PER_MINUTE: ${{ vars.ADMIN_RATE_LIMIT_PER_MINUTE || '0' }}
-          # Platform-wide budgets while TRUST_FORWARDED_HEADERS is false (every tier but ADMIN is
-          # keyed on the proxy IP). 0 = built-in ceiling. Raise AUTH_REFRESH during an incident —
-          # a throttled refresh is indistinguishable from a dead session on the client, so it
-          # presents as people being signed out.
-          AUTH_REFRESH_RATE_LIMIT_PER_MINUTE: ${{ vars.AUTH_REFRESH_RATE_LIMIT_PER_MINUTE || '0' }}
-          PUBLIC_RATE_LIMIT_PER_MINUTE: ${{ vars.PUBLIC_RATE_LIMIT_PER_MINUTE || '0' }}
-          # Holding a JDBC connection for the whole request is what open-session-in-view does, and
-          # turning it off 500s every endpoint that reads a lazy association while building its
-          # response. Overridable here so that is a restart and not a deploy — which is the whole
-          # point, and was not true the day it was needed.
-          SPRING_JPA_OPEN_IN_VIEW: ${{ vars.SPRING_JPA_OPEN_IN_VIEW || 'true' }}
-          # ── Cash on delivery ──
-          # Empty COD_COUNTRIES means EVERY market and COD_MAX_ORDER_AED 0 means NO ceiling, so
-          # set both before COD_ENABLED, not after.
-          COD_ENABLED: ${{ vars.COD_ENABLED || 'false' }}
-          COD_COUNTRIES: ${{ vars.COD_COUNTRIES || '' }}
-          COD_MAX_ORDER_AED: ${{ vars.COD_MAX_ORDER_AED || '0' }}
-          # ── Stock ──
-          # The LEGACY products.stock_quantity guard. Leave false — that column has drifted since V12
-          # and enforcing it refuses checkout on well-selling products. products.available_quantity
-          # (V55) is what limits orders now, and needs no flag: null means not tracked.
-          ENFORCE_PRODUCT_STOCK: ${{ vars.ENFORCE_PRODUCT_STOCK || 'false' }}
-          CATALOG_FIRST_CATEGORY: ${{ vars.CATALOG_FIRST_CATEGORY || 'Laptop' }}
-          # ── VAT ──
-          # Catalogue prices INCLUDE this. Nothing is added at checkout — the rate is only used to work
-          # out how much of a total already IS tax, for the "VAT 5% included" line and the invoice.
-          #
-          # Do NOT set it to 0 to avoid double-charging: nothing is charged twice, and 0 instead removes
-          # the VAT figure from every cart, checkout and invoice and stops orders recording the rate they
-          # were taxed at. (This comment used to advise the opposite — that belonged to the version that
-          # added the tax on top of the price.)
-          VAT_RATE_PERCENT: ${{ vars.VAT_RATE_PERCENT || '5' }}
-          VAT_COUNTRIES: ${{ vars.VAT_COUNTRIES || '' }}
-          # ── Email ──
-          SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
-          SENDGRID_FROM_EMAIL: ${{ secrets.SENDGRID_FROM_EMAIL }}
-          # ── OAuth ──
-          GOOGLE_ALLOWED_AUDIENCES: ${{ secrets.GOOGLE_LOGIN_V2_CLIENT_ID }}
-          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
-          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
-          GOOGLE_REDIRECT_URI: ${{ secrets.GOOGLE_REDIRECT_URI }}
-          APPLE_TEAM_ID: ${{ vars.APPLE_LOGIN_USE_V2 == 'true' && secrets.APPLE_LOGIN_V2_TEAM_ID || (vars.APPLE_LOGIN_USE_V2 != 'true' && secrets.APPLE_TEAM_ID) || '' }}
-          APPLE_CLIENT_ID: ${{ vars.APPLE_LOGIN_USE_V2 == 'true' && secrets.APPLE_LOGIN_V2_CLIENT_ID || (vars.APPLE_LOGIN_USE_V2 != 'true' && secrets.APPLE_CLIENT_ID) || '' }}
-          APPLE_IOS_CLIENT_ID: ${{ secrets.APPLE_IOS_CLIENT_ID }}
-          APPLE_KEY_ID: ${{ vars.APPLE_LOGIN_USE_V2 == 'true' && secrets.APPLE_LOGIN_V2_KEY_ID || (vars.APPLE_LOGIN_USE_V2 != 'true' && secrets.APPLE_KEY_ID) || '' }}
-          APPLE_PRIVATE_KEY: ${{ vars.APPLE_LOGIN_USE_V2 == 'true' && secrets.APPLE_LOGIN_V2_PRIVATE_KEY || (vars.APPLE_LOGIN_USE_V2 != 'true' && secrets.APPLE_PRIVATE_KEY) || '' }}
-          APPLE_REDIRECT_URI: ${{ vars.APPLE_LOGIN_USE_V2 == 'true' && secrets.APPLE_LOGIN_V2_REDIRECT_URI || (vars.APPLE_LOGIN_USE_V2 != 'true' && secrets.APPLE_REDIRECT_URI) || '' }}
-          # ── Paymob ──
-          PAYMOB_API_KEY: ${{ secrets.PAYMOB_API_KEY }}
-          PAYMOB_SECRET_KEY: ${{ secrets.PAYMOB_SECRET_KEY }}
-          PAYMOB_PUBLIC_KEY: ${{ secrets.PAYMOB_PUBLIC_KEY }}
-          PAYMOB_HMAC_SECRET: ${{ secrets.PAYMOB_HMAC_SECRET }}
-          PAYMOB_NOTIFICATION_URL: ${{ secrets.PAYMOB_NOTIFICATION_URL }}
-          PAYMOB_REDIRECTION_URL: ${{ secrets.PAYMOB_REDIRECTION_URL }}
-          PAYMOB_CARD_INTEGRATION_ID: ${{ secrets.PAYMOB_CARD_INTEGRATION_ID }}
-          PAYMOB_CARD_IFRAME_ID: ${{ secrets.PAYMOB_CARD_IFRAME_ID }}
-          PAYMOB_TABBY_INTEGRATION_ID: ${{ secrets.PAYMOB_TABBY_INTEGRATION_ID }}
-          PAYMOB_TAMARA_INTEGRATION_ID: ${{ secrets.PAYMOB_TAMARA_INTEGRATION_ID }}
-          # ── Quiqup (STAGING delivery test module; inert unless QUIQUP_ENABLED=true) ──
-          QUIQUP_ENABLED: ${{ vars.QUIQUP_ENABLED || 'false' }}
-          QUIQUP_BASE_URL: ${{ vars.QUIQUP_BASE_URL }}
-          QUIQUP_AUTH_MODE: ${{ vars.QUIQUP_AUTH_MODE }}
-          QUIQUP_API_KEY: ${{ secrets.QUIQUP_API_KEY }}
-          QUIQUP_API_KEY_HEADER: ${{ vars.QUIQUP_API_KEY_HEADER }}
-          QUIQUP_API_KEY_PREFIX: ${{ vars.QUIQUP_API_KEY_PREFIX }}
-          QUIQUP_ACCOUNT_ID: ${{ secrets.QUIQUP_ACCOUNT_ID }}
-          QUIQUP_WEBHOOK_SECRET: ${{ secrets.QUIQUP_WEBHOOK_SECRET }}
-          QUIQUP_WEBHOOK_REQUIRE_SIGNATURE: ${{ vars.QUIQUP_WEBHOOK_REQUIRE_SIGNATURE || 'false' }}
-          QUIQUP_WEBHOOK_TOKEN: ${{ secrets.QUIQUP_WEBHOOK_TOKEN }}
-          QUIQUP_WEBHOOK_TOKEN_HEADER: ${{ vars.QUIQUP_WEBHOOK_TOKEN_HEADER }}
-          QUIQUP_ALLOW_PRODUCTION_WRITES: ${{ vars.QUIQUP_ALLOW_PRODUCTION_WRITES || 'false' }}
-          QUIQUP_TIMEOUT_MS: ${{ vars.QUIQUP_TIMEOUT_MS || '20000' }}
-          QUIQUP_CONNECT_TIMEOUT_MS: ${{ vars.QUIQUP_CONNECT_TIMEOUT_MS || '5000' }}
-          # ── Quiqup automatic dispatch. A repo VARIABLE, and separate from QUIQUP_ENABLED:
-          # this is the switch that sends paid customer orders to a real courier unattended. ──
-          QUIQUP_DISPATCH_ENABLED: ${{ vars.QUIQUP_DISPATCH_ENABLED || 'false' }}
-          QUIQUP_DISPATCH_KIND: ${{ vars.QUIQUP_DISPATCH_KIND || 'partner_next_day' }}
-          QUIQUP_DISPATCH_AUTO_READY: ${{ vars.QUIQUP_DISPATCH_AUTO_READY || 'false' }}
-          # Summon the courier when the order moves to PACKAGING (on by default).
-          QUIQUP_DISPATCH_RELEASE_ON_PACKAGING: ${{ vars.QUIQUP_DISPATCH_RELEASE_ON_PACKAGING || 'true' }}
-          QUIQUP_DISPATCH_RETRY_AFTER_MINUTES: ${{ vars.QUIQUP_DISPATCH_RETRY_AFTER_MINUTES || '10' }}
-          QUIQUP_DISPATCH_MAX_ATTEMPTS: ${{ vars.QUIQUP_DISPATCH_MAX_ATTEMPTS || '5' }}
-          QUIQUP_DISPATCH_RETRY_HORIZON_HOURS: ${{ vars.QUIQUP_DISPATCH_RETRY_HORIZON_HOURS || '48' }}
-          QUIQUP_DISPATCH_RETRY_INTERVAL_MS: ${{ vars.QUIQUP_DISPATCH_RETRY_INTERVAL_MS || '300000' }}
-          # ── Quiqup cancel (stop the job when its order is cancelled; on by default) ──
-          # strict-customer-preflight also governs whether stock is returned on an unconfirmed
-          # cancel — a variable present in only two of the three required places silently falls
-          # back to the compiled default and changes customer-facing behaviour with no signal.
-          QUIQUP_CANCEL_ENABLED: ${{ vars.QUIQUP_CANCEL_ENABLED || 'true' }}
-          QUIQUP_CANCEL_STRICT_CUSTOMER_PREFLIGHT: ${{ vars.QUIQUP_CANCEL_STRICT_CUSTOMER_PREFLIGHT || 'true' }}
-          QUIQUP_CANCEL_MAX_ATTEMPTS: ${{ vars.QUIQUP_CANCEL_MAX_ATTEMPTS || '5' }}
-          QUIQUP_CANCEL_DEADLINE_MINUTES: ${{ vars.QUIQUP_CANCEL_DEADLINE_MINUTES || '120' }}
-          QUIQUP_CANCEL_RETRY_INTERVAL_MS: ${{ vars.QUIQUP_CANCEL_RETRY_INTERVAL_MS || '60000' }}
-          # ── ERPNext (Frappe) integration (TESTING; read-only, inert unless ERPNEXT_ENABLED=true) ──
-          ERPNEXT_ENABLED: ${{ vars.ERPNEXT_ENABLED || 'false' }}
-          ERPNEXT_BASE_URL: ${{ vars.ERPNEXT_BASE_URL }}
-          ERPNEXT_API_KEY: ${{ secrets.ERPNEXT_API_KEY }}
-          ERPNEXT_API_SECRET: ${{ secrets.ERPNEXT_API_SECRET }}
-          # Order push (PAID order → ERPNext Sales Order + Sales Invoice)
-          ERPNEXT_SYNC_ORDERS: ${{ vars.ERPNEXT_SYNC_ORDERS || 'true' }}
-          ERPNEXT_SUBMIT_DOCUMENTS: ${{ vars.ERPNEXT_SUBMIT_DOCUMENTS || 'true' }}
-          ERPNEXT_COMPANY: ${{ vars.ERPNEXT_COMPANY }}
-          ERPNEXT_AUTO_CREATE_CUSTOMER: ${{ vars.ERPNEXT_AUTO_CREATE_CUSTOMER || 'true' }}
-          ERPNEXT_AUTO_CREATE_ITEMS: ${{ vars.ERPNEXT_AUTO_CREATE_ITEMS || 'true' }}
-          ERPNEXT_DEFAULT_ITEM_GROUP: ${{ vars.ERPNEXT_DEFAULT_ITEM_GROUP }}
-          ERPNEXT_DEFAULT_UOM: ${{ vars.ERPNEXT_DEFAULT_UOM }}
-          ERPNEXT_CUSTOMER_GROUP: ${{ vars.ERPNEXT_CUSTOMER_GROUP }}
-          ERPNEXT_TERRITORY: ${{ vars.ERPNEXT_TERRITORY }}
-          ERPNEXT_SHIPPING_ACCOUNT_HEAD: ${{ vars.ERPNEXT_SHIPPING_ACCOUNT_HEAD }}
-          ERPNEXT_DEFAULT_WAREHOUSE: ${{ vars.ERPNEXT_DEFAULT_WAREHOUSE }}
-          # ── Claude API (AI repair price estimate + sell/trade-in valuation) ──
-          # Without ANTHROPIC_API_KEY both estimates ship disabled and the flows fall
-          # back to manual pricing, so an unset secret looks like a bug rather than a
-          # config gap — set it before enabling the repair/sell pages.
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
-          REPAIR_AI_ESTIMATE_ENABLED: ${{ vars.REPAIR_AI_ESTIMATE_ENABLED || 'true' }}
-          REPAIR_PRICING_PATH: ${{ vars.REPAIR_PRICING_PATH }}
-          SELL_AI_ESTIMATE_ENABLED: ${{ vars.SELL_AI_ESTIMATE_ENABLED || 'true' }}
-          SELL_PRICING_PATH: ${{ vars.SELL_PRICING_PATH }}
-          # ── Storefront AI assistant (public customer-support chatbot) ──
-          # Uses the same ANTHROPIC_API_KEY. ASSISTANT_ENABLED is a repo VARIABLE because this is
-          # the only public endpoint that spends money per request — turning it off must not need
-          # a code deploy. The caps below bound the daily spend; the per-IP rate limit only bounds
-          # a burst.
-          ASSISTANT_ENABLED: ${{ vars.ASSISTANT_ENABLED || 'true' }}
-          ASSISTANT_MODEL: ${{ vars.ASSISTANT_MODEL }}
-          ASSISTANT_TIMEOUT_SECONDS: ${{ vars.ASSISTANT_TIMEOUT_SECONDS || '45' }}
-          ASSISTANT_MAX_MESSAGES_PER_CONVERSATION: ${{ vars.ASSISTANT_MAX_MESSAGES_PER_CONVERSATION || '40' }}
-          ASSISTANT_MAX_CONVERSATIONS_PER_VISITOR_PER_DAY: ${{ vars.ASSISTANT_MAX_CONVERSATIONS_PER_VISITOR_PER_DAY || '20' }}
-          ASSISTANT_KNOWLEDGE_PATH: ${{ vars.ASSISTANT_KNOWLEDGE_PATH }}
-          # ── Delivery pricing (AED) ──
-          DELIVERY_FREE_SHIPPING_THRESHOLD_AED: ${{ vars.DELIVERY_FREE_SHIPPING_THRESHOLD_AED || '100.00' }}
-          # One delivery rate for every method and market, below the threshold above. Pickup stays free.
-          DELIVERY_FLAT_FEE_AED: ${{ vars.DELIVERY_FLAT_FEE_AED || '25.00' }}
-          # 30-minute delivery, off. Enforced server-side — hiding the client button closes nothing.
-          DELIVERY_EXPRESS_ENABLED: ${{ vars.DELIVERY_EXPRESS_ENABLED || 'false' }}
-          # RETIRED — all three are read by nothing. Delivery is DELIVERY_FLAT_FEE_AED above, for every
-          # method and market, so changing any of these changes no price.
-          DELIVERY_EXPRESS_FEE_AED: ${{ vars.DELIVERY_EXPRESS_FEE_AED || '20.00' }}
-          DELIVERY_QUIQUP_FEE_AED: ${{ vars.DELIVERY_QUIQUP_FEE_AED || '15.00' }}
-          DELIVERY_STANDARD_FEE_AED: ${{ vars.DELIVERY_STANDARD_FEE_AED || '15.00' }}
-          # Still live, but for DISPATCH not pricing: where an order may be handed to Quiqup.
-          DELIVERY_QUIQUP_COUNTRIES: ${{ vars.DELIVERY_QUIQUP_COUNTRIES || 'UAE' }}
-          # ── Website visitor analytics ──
-          # ANALYTICS_ENABLED is the kill switch on the storefront page-view beacon, the only
-          # unauthenticated write endpoint; it must be flippable from repo vars, not a code deploy.
-          # Every var is optional — docker-compose.app.yml supplies the same defaults, so an unset
-          # or empty value here still boots.
-          ANALYTICS_ENABLED: ${{ vars.ANALYTICS_ENABLED || 'true' }}
-          ANALYTICS_RETENTION_DAYS: ${{ vars.ANALYTICS_RETENTION_DAYS || '400' }}
-          ANALYTICS_IP_SALT: ${{ secrets.ANALYTICS_IP_SALT }}
-          # ── Twilio ──
-          TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
-          TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
-          TWILIO_PHONE_NUMBER: ${{ secrets.TWILIO_PHONE_NUMBER }}
-          TWILIO_VERIFY_SERVICE_SID: ${{ secrets.TWILIO_VERIFY_SERVICE_SID }}
-          # ── Storage / push ──
-          FIREBASE_SERVICE_ACCOUNT_KEY: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_KEY }}
-          COURIER_SERVICE_PRIVATE_KEY: ${{ secrets.COURIER_SERVICE_PRIVATE_KEY }}
-          CONTABO_S3_ENDPOINT: ${{ secrets.CONTABO_S3_ENDPOINT }}
-          CONTABO_S3_ACCESS_KEY: ${{ secrets.CONTABO_S3_ACCESS_KEY }}
-          CONTABO_S3_SECRET_KEY: ${{ secrets.CONTABO_S3_SECRET_KEY }}
-          CONTABO_S3_BUCKET_NAME: ${{ secrets.CONTABO_S3_BUCKET_NAME }}
-          CONTABO_S3_PUBLIC_URL: ${{ secrets.CONTABO_S3_PUBLIC_URL }}
-          # Public CDN hostname images are signed for. Empty = serve from the object store.
-          CONTABO_CDN_URL: ${{ secrets.CONTABO_CDN_URL }}
         with:
           host: ${{ secrets[matrix.host_secret] }}
+          # Refuses a server that is not the one we know, so a hijacked DNS name or address cannot
+          # receive the deploy key's session and the registry credential.
+          fingerprint: ${{ secrets[matrix.fingerprint_secret] }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
-          command_timeout: 10m
-          envs: IMAGE_TAG,WG_BIND_IP,DOCKER_USERNAME,DOCKER_PASSWORD,DB_USERNAME,DB_PASSWORD,REDIS_PASSWORD,RABBITMQ_USERNAME,RABBITMQ_PASSWORD,HIBERNATE_DDL_AUTO,MFA_ENABLED,BOOTSTRAP_ADMIN_EMAIL,BOOTSTRAP_ADMIN_PASSWORD,JWT_SECRET,JWT_ACCESS_TOKEN_MINUTES,JWT_REFRESH_TOKEN_DAYS,JWT_REFRESH_REUSE_GRACE_SECONDS,MFA_SECRET_ENCRYPTION_KEY,CORS_ALLOWED_ORIGINS,WEB_BASE_URL,RATE_LIMIT_BYPASS_KEY,TRUST_FORWARDED_HEADERS,ADMIN_RATE_LIMIT_PER_MINUTE,AUTH_REFRESH_RATE_LIMIT_PER_MINUTE,PUBLIC_RATE_LIMIT_PER_MINUTE,SPRING_JPA_OPEN_IN_VIEW,COD_ENABLED,COD_COUNTRIES,COD_MAX_ORDER_AED,ENFORCE_PRODUCT_STOCK,CATALOG_FIRST_CATEGORY,VAT_RATE_PERCENT,VAT_COUNTRIES,SENDGRID_API_KEY,SENDGRID_FROM_EMAIL,GOOGLE_ALLOWED_AUDIENCES,GOOGLE_CLIENT_ID,GOOGLE_CLIENT_SECRET,GOOGLE_REDIRECT_URI,APPLE_TEAM_ID,APPLE_CLIENT_ID,APPLE_IOS_CLIENT_ID,APPLE_KEY_ID,APPLE_PRIVATE_KEY,APPLE_REDIRECT_URI,PAYMOB_API_KEY,PAYMOB_SECRET_KEY,PAYMOB_PUBLIC_KEY,PAYMOB_HMAC_SECRET,PAYMOB_NOTIFICATION_URL,PAYMOB_REDIRECTION_URL,PAYMOB_CARD_INTEGRATION_ID,PAYMOB_CARD_IFRAME_ID,PAYMOB_TABBY_INTEGRATION_ID,PAYMOB_TAMARA_INTEGRATION_ID,TWILIO_ACCOUNT_SID,TWILIO_AUTH_TOKEN,TWILIO_PHONE_NUMBER,TWILIO_VERIFY_SERVICE_SID,FIREBASE_SERVICE_ACCOUNT_KEY,COURIER_SERVICE_PRIVATE_KEY,CONTABO_S3_ENDPOINT,CONTABO_S3_ACCESS_KEY,CONTABO_S3_SECRET_KEY,CONTABO_S3_BUCKET_NAME,CONTABO_S3_PUBLIC_URL,CONTABO_CDN_URL,QUIQUP_ENABLED,QUIQUP_BASE_URL,QUIQUP_AUTH_MODE,QUIQUP_API_KEY,QUIQUP_API_KEY_HEADER,QUIQUP_API_KEY_PREFIX,QUIQUP_ACCOUNT_ID,QUIQUP_WEBHOOK_SECRET,QUIQUP_WEBHOOK_REQUIRE_SIGNATURE,QUIQUP_WEBHOOK_TOKEN,QUIQUP_WEBHOOK_TOKEN_HEADER,QUIQUP_ALLOW_PRODUCTION_WRITES,QUIQUP_TIMEOUT_MS,QUIQUP_CONNECT_TIMEOUT_MS,QUIQUP_DISPATCH_ENABLED,QUIQUP_DISPATCH_KIND,QUIQUP_DISPATCH_AUTO_READY,QUIQUP_DISPATCH_RELEASE_ON_PACKAGING,QUIQUP_DISPATCH_RETRY_AFTER_MINUTES,QUIQUP_DISPATCH_MAX_ATTEMPTS,QUIQUP_DISPATCH_RETRY_HORIZON_HOURS,QUIQUP_DISPATCH_RETRY_INTERVAL_MS,QUIQUP_CANCEL_ENABLED,QUIQUP_CANCEL_STRICT_CUSTOMER_PREFLIGHT,QUIQUP_CANCEL_MAX_ATTEMPTS,QUIQUP_CANCEL_DEADLINE_MINUTES,QUIQUP_CANCEL_RETRY_INTERVAL_MS,ERPNEXT_ENABLED,ERPNEXT_BASE_URL,ERPNEXT_API_KEY,ERPNEXT_API_SECRET,ERPNEXT_SYNC_ORDERS,ERPNEXT_SUBMIT_DOCUMENTS,ERPNEXT_COMPANY,ERPNEXT_AUTO_CREATE_CUSTOMER,ERPNEXT_AUTO_CREATE_ITEMS,ERPNEXT_DEFAULT_ITEM_GROUP,ERPNEXT_DEFAULT_UOM,ERPNEXT_CUSTOMER_GROUP,ERPNEXT_TERRITORY,ERPNEXT_SHIPPING_ACCOUNT_HEAD,ERPNEXT_DEFAULT_WAREHOUSE,ANTHROPIC_API_KEY,ANTHROPIC_MODEL,REPAIR_AI_ESTIMATE_ENABLED,REPAIR_PRICING_PATH,SELL_AI_ESTIMATE_ENABLED,SELL_PRICING_PATH,DELIVERY_FREE_SHIPPING_THRESHOLD_AED,DELIVERY_FLAT_FEE_AED,DELIVERY_EXPRESS_ENABLED,DELIVERY_EXPRESS_FEE_AED,DELIVERY_QUIQUP_FEE_AED,DELIVERY_STANDARD_FEE_AED,DELIVERY_QUIQUP_COUNTRIES,ASSISTANT_ENABLED,ASSISTANT_MODEL,ASSISTANT_TIMEOUT_SECONDS,ASSISTANT_MAX_MESSAGES_PER_CONVERSATION,ASSISTANT_MAX_CONVERSATIONS_PER_VISITOR_PER_DAY,ASSISTANT_KNOWLEDGE_PATH,ANALYTICS_ENABLED,ANALYTICS_RETENTION_DAYS,ANALYTICS_IP_SALT
+          # Pull, then the health gate, then the same again for a rollback, at worst about 14 minutes.
+          command_timeout: 15m
+          envs: IMAGE_TAG,WG_BIND_IP,DEPLOY_SKIP_GATES,DOCKER_USERNAME,DOCKER_PASSWORD
           script: |
             set -euo pipefail
             cd ${{ env.DEPLOY_PATH }}
 
-            # ── Firebase service-account JSON (base64-encoded secret) ──────────
-            # Dir is pre-created and owned by the deploy user during host setup.
-            printf '%s' "${FIREBASE_SERVICE_ACCOUNT_KEY}" | base64 -d > /opt/buyology/firebase/service-account.json
+            # ── The server's settings file ─────────────────────────────────────
+            # Every app setting and secret: one KEY='value' per line, identical on both web servers.
+            # docs/ops/server-env.md is the reference; deploy/backend.env.example lists every key.
+            SERVER_ENV_FILE="${{ env.SERVER_ENV_FILE }}"
+            SERVER_ENV_DIR=$(dirname "$SERVER_ENV_FILE")
+            SERVER_ENV_TEMPLATE=incoming/deploy/backend.env.example
+            KEY_LINE='^[A-Za-z_][A-Za-z0-9_]*='
 
-            # ── Export secrets so compose ${VAR} substitution picks them up ────
-            export DOCKER_USERNAME IMAGE_TAG WG_BIND_IP DB_USERNAME DB_PASSWORD \
-                   REDIS_PASSWORD RABBITMQ_USERNAME RABBITMQ_PASSWORD \
-                   HIBERNATE_DDL_AUTO MFA_ENABLED BOOTSTRAP_ADMIN_EMAIL BOOTSTRAP_ADMIN_PASSWORD \
-                   JWT_SECRET MFA_SECRET_ENCRYPTION_KEY CORS_ALLOWED_ORIGINS WEB_BASE_URL \
-                   JWT_ACCESS_TOKEN_MINUTES JWT_REFRESH_TOKEN_DAYS JWT_REFRESH_REUSE_GRACE_SECONDS \
-                   RATE_LIMIT_BYPASS_KEY TRUST_FORWARDED_HEADERS ADMIN_RATE_LIMIT_PER_MINUTE \
-                   AUTH_REFRESH_RATE_LIMIT_PER_MINUTE PUBLIC_RATE_LIMIT_PER_MINUTE \
-                   SPRING_JPA_OPEN_IN_VIEW \
-                   COD_ENABLED COD_COUNTRIES COD_MAX_ORDER_AED ENFORCE_PRODUCT_STOCK CATALOG_FIRST_CATEGORY \
-                   VAT_RATE_PERCENT VAT_COUNTRIES \
-                   SENDGRID_API_KEY SENDGRID_FROM_EMAIL \
-                   GOOGLE_ALLOWED_AUDIENCES GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REDIRECT_URI \
-                   APPLE_TEAM_ID APPLE_CLIENT_ID APPLE_IOS_CLIENT_ID APPLE_KEY_ID APPLE_PRIVATE_KEY APPLE_REDIRECT_URI \
-                   PAYMOB_API_KEY PAYMOB_SECRET_KEY PAYMOB_PUBLIC_KEY PAYMOB_HMAC_SECRET \
-                   PAYMOB_NOTIFICATION_URL PAYMOB_REDIRECTION_URL \
-                   PAYMOB_CARD_INTEGRATION_ID PAYMOB_CARD_IFRAME_ID \
-                   PAYMOB_TABBY_INTEGRATION_ID PAYMOB_TAMARA_INTEGRATION_ID \
-                   TWILIO_ACCOUNT_SID TWILIO_AUTH_TOKEN TWILIO_PHONE_NUMBER TWILIO_VERIFY_SERVICE_SID \
-                   COURIER_SERVICE_PRIVATE_KEY \
-                   CONTABO_S3_ENDPOINT CONTABO_S3_ACCESS_KEY CONTABO_S3_SECRET_KEY \
-                   CONTABO_S3_BUCKET_NAME CONTABO_S3_PUBLIC_URL CONTABO_CDN_URL \
-                   QUIQUP_ENABLED QUIQUP_BASE_URL QUIQUP_AUTH_MODE QUIQUP_API_KEY \
-                   QUIQUP_API_KEY_HEADER QUIQUP_API_KEY_PREFIX QUIQUP_ACCOUNT_ID QUIQUP_WEBHOOK_SECRET \
-                   QUIQUP_WEBHOOK_REQUIRE_SIGNATURE \
-                   QUIQUP_WEBHOOK_TOKEN QUIQUP_WEBHOOK_TOKEN_HEADER \
-                   QUIQUP_ALLOW_PRODUCTION_WRITES QUIQUP_TIMEOUT_MS QUIQUP_CONNECT_TIMEOUT_MS \
-                   QUIQUP_DISPATCH_ENABLED QUIQUP_DISPATCH_KIND QUIQUP_DISPATCH_AUTO_READY QUIQUP_DISPATCH_RELEASE_ON_PACKAGING \
-                   QUIQUP_DISPATCH_RETRY_AFTER_MINUTES QUIQUP_DISPATCH_MAX_ATTEMPTS \
-                   QUIQUP_DISPATCH_RETRY_HORIZON_HOURS QUIQUP_DISPATCH_RETRY_INTERVAL_MS \
-                   QUIQUP_CANCEL_ENABLED QUIQUP_CANCEL_STRICT_CUSTOMER_PREFLIGHT \
-                   QUIQUP_CANCEL_MAX_ATTEMPTS QUIQUP_CANCEL_DEADLINE_MINUTES \
-                   QUIQUP_CANCEL_RETRY_INTERVAL_MS \
-                   ERPNEXT_ENABLED ERPNEXT_BASE_URL ERPNEXT_API_KEY ERPNEXT_API_SECRET \
-                   ERPNEXT_SYNC_ORDERS ERPNEXT_SUBMIT_DOCUMENTS ERPNEXT_COMPANY \
-                   ERPNEXT_AUTO_CREATE_CUSTOMER ERPNEXT_AUTO_CREATE_ITEMS \
-                   ERPNEXT_DEFAULT_ITEM_GROUP ERPNEXT_DEFAULT_UOM \
-                   ERPNEXT_CUSTOMER_GROUP ERPNEXT_TERRITORY ERPNEXT_SHIPPING_ACCOUNT_HEAD \
-                   ERPNEXT_DEFAULT_WAREHOUSE \
-                   ANTHROPIC_API_KEY ANTHROPIC_MODEL \
-                   REPAIR_AI_ESTIMATE_ENABLED REPAIR_PRICING_PATH \
-                   SELL_AI_ESTIMATE_ENABLED SELL_PRICING_PATH \
-                   ASSISTANT_ENABLED ASSISTANT_MODEL ASSISTANT_TIMEOUT_SECONDS \
-                   ASSISTANT_MAX_MESSAGES_PER_CONVERSATION \
-                   ASSISTANT_MAX_CONVERSATIONS_PER_VISITOR_PER_DAY ASSISTANT_KNOWLEDGE_PATH \
-                   DELIVERY_FREE_SHIPPING_THRESHOLD_AED DELIVERY_FLAT_FEE_AED \
-                   DELIVERY_EXPRESS_ENABLED DELIVERY_EXPRESS_FEE_AED \
-                   DELIVERY_QUIQUP_FEE_AED DELIVERY_STANDARD_FEE_AED DELIVERY_QUIQUP_COUNTRIES \
-                   ANALYTICS_ENABLED ANALYTICS_RETENTION_DAYS ANALYTICS_IP_SALT
+            # Every compose call goes through this, so each one reads the same settings. A variable in this
+            # shell still beats the file, which is why only five are exported further down.
+            dc() { docker compose --env-file "$SERVER_ENV_FILE" "$@"; }
+
+            # One value from an env file, read the way compose reads a KEY='value' line, but never sourced or
+            # evaluated, so a $, a backtick or a space stays what it is. The last line for the key wins, and
+            # outer single or double quotes are stripped. Empty when the key is missing.
+            env_get() {
+              local line value
+              line=$(grep -E "^$2=" "$1" | tail -n 1 || true)
+              value=${line#*=}
+              case "$value" in
+                \'*) value=${value#\'}; value=${value%%\'*} ;;
+                \"*) value=${value#\"}; value=${value%%\"*} ;;
+                *) value=${value%%[[:space:]]#*}; value=${value%"${value##*[![:space:]]}"} ;;
+              esac
+              printf '%s' "$value"
+            }
+
+            # GNU tools on the servers; the second form lets the tests run on a Mac.
+            mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+            sha256_of() { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; }
+
+            stop() {
+              printf 'ERROR: %s\n' "$@"
+              echo "Nothing was touched: the running container, the compose file and the Firebase key are as they were."
+              exit 1
+            }
+
+            # ── Preflight: the settings file is there, private, well formed and complete ──
+            # First, before anything is touched, and not skipped by DEPLOY_SKIP_GATES: a settings mistake is
+            # not an outage. Names, line numbers, counts and a fingerprint only: no value is ever printed.
+            if [ -L "$SERVER_ENV_FILE" ] || [ ! -f "$SERVER_ENV_FILE" ]; then
+              stop "The settings file $SERVER_ENV_FILE is missing on ${{ matrix.name }}, or is not a regular file." \
+                   "Every app setting and secret comes from it: docs/ops/server-env.md says how to create it."
+            fi
+            if [ ! -O "$SERVER_ENV_FILE" ] || [ ! -O "$SERVER_ENV_DIR" ]; then
+              stop "$SERVER_ENV_FILE and its folder must belong to the deploy user, $(id -un)."
+            fi
+            ENV_FILE_MODE=$(mode_of "$SERVER_ENV_FILE")
+            if [ "$ENV_FILE_MODE" != "600" ] && [ "$ENV_FILE_MODE" != "400" ]; then
+              stop "$SERVER_ENV_FILE has mode $ENV_FILE_MODE, so others on this host may read it. It must be 600: chmod 600 $SERVER_ENV_FILE"
+            fi
+            ENV_DIR_MODE=$(mode_of "$SERVER_ENV_DIR")
+            if [ "$ENV_DIR_MODE" != "700" ]; then
+              stop "$SERVER_ENV_DIR has mode $ENV_DIR_MODE. It must be 700: chmod 700 $SERVER_ENV_DIR"
+            fi
+            if [ ! -f "$SERVER_ENV_TEMPLATE" ]; then
+              stop "The settings template did not arrive with the compose file: $SERVER_ENV_TEMPLATE"
+            fi
+
+            # Compose reads more forms than these, but compose and env_get agree only on these: KEY=... lines,
+            # comments and blank lines, and a value that opens a single quote closes it on the same line. Compose
+            # takes a backslash before the closing quote as escaping it, so a value cannot end in one either.
+            BAD_LINES=$(grep -n -v -E "^[[:space:]]*(#.*)?\$|$KEY_LINE" "$SERVER_ENV_FILE" | cut -d: -f1 | paste -sd, - || true)
+            if [ -n "$BAD_LINES" ]; then
+              stop "$SERVER_ENV_FILE has lines that are neither KEY='value' nor a comment: line(s) $BAD_LINES." \
+                   "Every setting is one line, KEY='value'. A value cannot span lines (docs/ops/server-env.md)."
+            fi
+            UNCLOSED=$( { grep -n -E "$KEY_LINE'" "$SERVER_ENV_FILE" | grep -v -E "^[0-9]+:[A-Za-z_][A-Za-z0-9_]*='[^']*'[[:space:]]*(#.*)?\$"
+                          grep -n -E "$KEY_LINE'.*\\\\'[[:space:]]*(#.*)?\$" "$SERVER_ENV_FILE"; } | cut -d: -f1 | sort -n -u | paste -sd, - || true)
+            if [ -n "$UNCLOSED" ]; then
+              stop "$SERVER_ENV_FILE has a single-quoted value that does not close, holds a quote or ends in a backslash: line(s) $UNCLOSED." \
+                   "A value cannot contain a single quote or end in a backslash (docs/ops/server-env.md)."
+            fi
+
+            FILE_KEYS=$(grep -o -E "$KEY_LINE" "$SERVER_ENV_FILE" | tr -d = | sort -u || true)
+            TEMPLATE_KEYS=$(grep -o -E "$KEY_LINE" "$SERVER_ENV_TEMPLATE" | tr -d = | sort -u)
+            # The template marks a key as required with a line "# required" in the comment block above it.
+            REQUIRED_KEYS=$(awk '/^# required[[:space:]]*$/ { required = 1; next }
+                                 /^[A-Za-z_][A-Za-z0-9_]*=/ { if (required) { sub(/=.*/, ""); print } required = 0; next }
+                                 /^[[:space:]]*$/ { required = 0 }' "$SERVER_ENV_TEMPLATE")
+            MISSING=""
+            for key in $REQUIRED_KEYS; do
+              [ -n "$(env_get "$SERVER_ENV_FILE" "$key")" ] || MISSING="$MISSING $key"
+            done
+            if [ -n "$MISSING" ]; then
+              stop "Required settings are missing or empty in $SERVER_ENV_FILE:$MISSING" \
+                   "Add them on BOTH web servers (docs/ops/server-env.md), then run this workflow again."
+            fi
+            UNKNOWN=""
+            for key in $FILE_KEYS; do
+              printf '%s\n' "$TEMPLATE_KEYS" | grep -qx "$key" || UNKNOWN="$UNKNOWN $key"
+            done
+            if [ -n "$UNKNOWN" ]; then
+              echo "WARNING: keys in $SERVER_ENV_FILE that the template does not list, so they reach nothing:$UNKNOWN"
+              echo "         Misspelt? The keys the app reads are in deploy/backend.env.example."
+            fi
+            DUPLICATES=$(grep -o -E "$KEY_LINE" "$SERVER_ENV_FILE" | sort | uniq -d | tr -d = | paste -sd' ' - || true)
+            if [ -n "$DUPLICATES" ]; then
+              echo "WARNING: keys set more than once in $SERVER_ENV_FILE (the last line counts): $DUPLICATES"
+            fi
+            UNQUOTED=$(grep -E "$KEY_LINE" "$SERVER_ENV_FILE" | grep -v -E "${KEY_LINE}('|[[:space:]]*\$)" | cut -d= -f1 | paste -sd' ' - || true)
+            if [ -n "$UNQUOTED" ]; then
+              echo "WARNING: values not in single quotes, in which compose expands \$ and backslashes: $UNQUOTED"
+            fi
+
+            # The fingerprint is the start of the file's SHA-256: equal on both servers = identical files.
+            KEY_COUNT=$(printf '%s\n' "$FILE_KEYS" | grep -c . || true)
+            FINGERPRINT=$(sha256_of "$SERVER_ENV_FILE" | cut -c1-12)
+            echo "Settings file on ${{ matrix.name }}: $KEY_COUNT keys, fingerprint $FINGERPRINT."
+            echo "  The other web server must show the same fingerprint, or the two files differ."
+
+            # ── Preflight: can two-factor sign-in start with these settings? ───
+            # The app refuses to start with MFA_ENABLED=true and no usable MFA_SECRET_ENCRYPTION_KEY, and
+            # with a short MFA_EXEMPT_KEY. Caught here, before anything is touched, because a refused start
+            # would roll back to the previous image with the same settings. Not skipped by
+            # DEPLOY_SKIP_GATES: this is a settings mistake, not an outage. Read from the settings file;
+            # lengths only, no value is printed.
+            MFA_KEY_VALUE=$(env_get "$SERVER_ENV_FILE" MFA_SECRET_ENCRYPTION_KEY)
+            if [ "$(env_get "$SERVER_ENV_FILE" MFA_ENABLED)" = "true" ]; then
+              if [ "${#MFA_KEY_VALUE}" -lt 32 ]; then
+                stop "MFA_ENABLED=true needs MFA_SECRET_ENCRYPTION_KEY in $SERVER_ENV_FILE, at least 32 characters" \
+                     "(openssl rand -base64 48). It is empty or too short, so this deploy stops here."
+              fi
+              if [ "$MFA_KEY_VALUE" = "$(env_get "$SERVER_ENV_FILE" JWT_SECRET)" ]; then
+                stop "MFA_SECRET_ENCRYPTION_KEY must not be the same value as JWT_SECRET."
+              fi
+            fi
+            MFA_EXEMPT_KEY_VALUE=$(env_get "$SERVER_ENV_FILE" MFA_EXEMPT_KEY)
+            if [ -n "$MFA_EXEMPT_KEY_VALUE" ] && [ "${#MFA_EXEMPT_KEY_VALUE}" -lt 32 ]; then
+              stop "MFA_EXEMPT_KEY is set but shorter than 32 characters (openssl rand -hex 32)."
+            fi
+            unset MFA_KEY_VALUE MFA_EXEMPT_KEY_VALUE
+
+            # ── Preflight: does Postgres answer from this host? ────────────────
+            # A new container cannot boot without it, so swapping one in during a database fault
+            # replaces a replica that may still be serving with one that cannot start. The probe is
+            # the 8-byte SSLRequest. Any live server replies with one byte, S or N, before login, so it
+            # needs no credentials. Nothing below this block has run yet: on a refusal the running
+            # container, the compose file and the Firebase key are all as they were.
+            if [ "${DEPLOY_SKIP_GATES}" = "true" ]; then
+              echo "WARNING: DEPLOY_SKIP_GATES=true: skipping the Postgres preflight and any rollback."
+            else
+              PG_REPLY=$(timeout 8 bash -c "exec 3<>/dev/tcp/10.10.0.4/5432; printf '\0\0\0\10\4\322\26\57' >&3; head -c1 <&3" || true)
+              case "$PG_REPLY" in
+                S|N) echo "Postgres answered the preflight from ${{ matrix.name }}." ;;
+                *)
+                  echo "ERROR: Postgres did not answer from ${{ matrix.name }}, so this deploy stops here."
+                  echo "The running container was not touched. Repo variable DEPLOY_SKIP_GATES=true overrides this."
+                  exit 1
+                  ;;
+              esac
+            fi
+
+            # ── What compose takes from this shell, not from the settings file ─
+            # A variable in this shell beats the same key in the file, so only what the deploy itself
+            # decides is exported. PAYMOB_BASE_URL is Paymob's UAE address, fixed with the code.
+            DEPLOY_GID="$(id -g)"
+            export IMAGE_TAG WG_BIND_IP DEPLOY_GID DOCKER_USERNAME
             export PAYMOB_BASE_URL=https://uae.paymob.com
+            # Compose would also read a project .env; the settings file must be the only source.
             rm -f .env
+
+            # ── Preflight: can compose read the settings file with the new compose file? ──
+            # --quiet prints errors only, so no value reaches the run log.
+            if ! dc -f incoming/docker-compose.app.yml config --quiet; then
+              stop "Compose could not read $SERVER_ENV_FILE with the new compose file (its message is above)."
+            fi
+
+            # ── Firebase service-account JSON (base64, from the settings file) ─
+            # Dir is pre-created and owned by the deploy user during host setup. Readable by the deploy
+            # user's group only: the container reads it through group_add (DEPLOY_GID), and no other
+            # account on the host can. umask covers a new file, chmod an existing one. An empty key leaves
+            # the file already on this host as it is.
+            FIREBASE_KEY_FILE=/opt/buyology/firebase/service-account.json
+            FIREBASE_KEY_VALUE=$(env_get "$SERVER_ENV_FILE" FIREBASE_SERVICE_ACCOUNT_KEY)
+            if [ -n "$FIREBASE_KEY_VALUE" ]; then
+              ( umask 027; printf '%s' "$FIREBASE_KEY_VALUE" | base64 -d > "$FIREBASE_KEY_FILE" )
+            elif [ -f "$FIREBASE_KEY_FILE" ]; then
+              echo "FIREBASE_SERVICE_ACCOUNT_KEY is empty in the settings file: the Firebase key already on this host stays."
+            else
+              # An empty file, as an empty secret gave before: a missing one would become a folder when mounted.
+              echo "WARNING: FIREBASE_SERVICE_ACCOUNT_KEY is empty and this host has no Firebase key: push notifications will fail."
+              ( umask 027; : > "$FIREBASE_KEY_FILE" )
+            fi
+            unset FIREBASE_KEY_VALUE
+            # The group the container joins must be the file's group, whoever created it first.
+            chgrp "$DEPLOY_GID" "$FIREBASE_KEY_FILE"
+            chmod 640 "$FIREBASE_KEY_FILE"
+            chmod 750 "$(dirname "$FIREBASE_KEY_FILE")"
+
+            # ── Remember what is running, for a rollback ───────────────────────
+            # By image id under a local tag, so going back needs neither the registry nor a tag that
+            # a later push may have moved. Empty on a host with no container yet.
+            PREVIOUS_IMAGE=$(docker inspect --format '{{.Image}}' ecommerce-app 2>/dev/null || true)
+            if [ -n "$PREVIOUS_IMAGE" ]; then
+              docker tag "$PREVIOUS_IMAGE" "${DOCKER_USERNAME}/ecommerce-app:rollback"
+            fi
 
             # ── Login, pull, roll this replica ─────────────────────────────────
             printf '%s' "${DOCKER_PASSWORD}" | docker login -u "${DOCKER_USERNAME}" --password-stdin
-            docker compose -f docker-compose.app.yml pull app
-            docker compose -f docker-compose.app.yml up -d
+            unset DOCKER_PASSWORD
+            # The push credential must not stay in the deploy user's ~/.docker/config.json between deploys:
+            # anything that can read that file could push an image the next deploy would run. Logged out
+            # however the script ends; the rollback needs no registry (it runs a local tag).
+            trap 'docker logout >/dev/null 2>&1 || true' EXIT
+            dc -f incoming/docker-compose.app.yml pull app
+            if [ -f docker-compose.app.yml ]; then
+              cp docker-compose.app.yml docker-compose.app.yml.previous
+            fi
+            cp incoming/docker-compose.app.yml docker-compose.app.yml
 
-            # ── Readiness probe (max 150s) ─────────────────────────────────────
-            sleep 40
-            echo "Waiting for app readiness on ${{ matrix.name }}..."
-            for i in $(seq 1 30); do
-              # The app publishes 8080 on its WireGuard IP only (not localhost),
-              # so probe that address — same endpoint HAProxy will health-check.
-              HTTP=$(curl -s -o /dev/null -w "%{http_code}" "http://${WG_BIND_IP}:8080/actuator/health" || echo "000")
-              if [ "$HTTP" = "200" ]; then
-                echo "  ${{ matrix.name }} healthy (HTTP 200)."
-                break
+            # ── Readiness probe (at least 190s) ────────────────────────────────
+            wait_until_healthy() {
+              sleep 40
+              echo "Waiting for app readiness on ${{ matrix.name }}..."
+              for i in $(seq 1 30); do
+                # The app publishes 8080 on its WireGuard IP only (not localhost),
+                # so probe that address — same endpoint HAProxy will health-check.
+                HTTP=$(curl -s --max-time 5 -o /dev/null -w "%{http_code}" "http://${WG_BIND_IP}:8080/actuator/health" || true)
+                if [ "$HTTP" = "200" ]; then
+                  echo "  ${{ matrix.name }} healthy (HTTP 200)."
+                  return 0
+                fi
+                echo "  attempt $i/30: HTTP $HTTP"
+                sleep 5
+              done
+              return 1
+            }
+
+            # A failed `up` counts too: a rejected setting can stop the new container only after the
+            # old one has gone. A rollback cannot undo a migration, so the old image has to tolerate
+            # a schema the new one moved on. A migration that outlasts this gate dies with its
+            # container, and Flyway runs each in one transaction, so it is simply not applied.
+            if ! { dc -f docker-compose.app.yml up -d && wait_until_healthy; }; then
+              echo "ERROR: ${{ matrix.name }} did not become healthy."
+              dc -f docker-compose.app.yml ps || true
+              # The container's state and health checks only, never its logs: everyone with repo access
+              # can read a run for 90 days, and the app log carries tokens, signatures and customer data.
+              docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' ecommerce-app 2>/dev/null | head -c 500 || true
+              docker inspect --format '{{json .State.Health}}' ecommerce-app 2>/dev/null | head -c 2000 || true
+              echo
+              echo "The app log stays on the host. On ${{ matrix.name }}:"
+              echo "  cd ${{ env.DEPLOY_PATH }} && WG_BIND_IP=${WG_BIND_IP} DEPLOY_GID=\$(id -g) docker compose --env-file ${SERVER_ENV_FILE} -f docker-compose.app.yml logs app"
+              if [ "${DEPLOY_SKIP_GATES}" = "true" ]; then
+                echo "DEPLOY_SKIP_GATES=true: leaving the new container in place."
+              elif [ -z "$PREVIOUS_IMAGE" ]; then
+                echo "No container was running here before this deploy, so there is nothing to go back to."
+              else
+                echo "Rolling ${{ matrix.name }} back to the image it was running."
+                if [ -f docker-compose.app.yml.previous ]; then
+                  cp docker-compose.app.yml.previous docker-compose.app.yml
+                fi
+                # A compose file from before group_add cannot read the 0640 key, and the app does not
+                # start without it, so the rollback gets the old permissions back with the old file.
+                if ! grep -q 'group_add' docker-compose.app.yml; then
+                  chmod 644 "$FIREBASE_KEY_FILE"
+                fi
+                # The same settings file: a rollback goes back to the old image, not to old settings.
+                if IMAGE_TAG=rollback dc -f docker-compose.app.yml up -d && wait_until_healthy; then
+                  echo "Rollback finished: ${{ matrix.name }} is healthy on the previous image."
+                else
+                  echo "ERROR: the rollback did not become healthy either. ${{ matrix.name }} needs attention."
+                fi
               fi
-              if [ "$i" = "30" ]; then
-                echo "ERROR: ${{ matrix.name }} not ready in 150s (last HTTP: $HTTP)."
-                docker compose -f docker-compose.app.yml ps
-                docker compose -f docker-compose.app.yml logs --tail=100 app
-                exit 1
-              fi
-              echo "  attempt $i/30: HTTP $HTTP"
-              sleep 5
-            done
+              exit 1
+            fi
 
             # ── What the feature toggles actually resolved to ──────────────────
-            #
-            # Only the non-secret ones. A repo variable that was never created — or created as a
-            # SECRET instead of a VARIABLE, or misspelled, or scoped to an environment — resolves to
-            # the `|| 'default'` fallback with no error anywhere, so the deploy goes green and the
-            # feature stays off. That failure is invisible without this, and it has already cost real
-            # debugging time on COD_ENABLED. Print it so the run log answers "did my variable land?"
+            # Only the non-secret ones, read from the settings file. "(default)" means the key is missing
+            # or empty there, so compose used the default the template shows. A key misspelt in the file
+            # shows up here as its default, and by name in the warning at the top of this log.
+            show() {
+              local value
+              value=$(env_get "$SERVER_ENV_FILE" "$1")
+              if [ -z "$value" ]; then
+                value=$(env_get "$SERVER_ENV_TEMPLATE" "$1")
+                value="${value:-${2:-<empty>}} (default)"
+              fi
+              printf '  %-38s %s\n' "$1" "$value"
+            }
+            show_set() {
+              if [ -n "$(env_get "$SERVER_ENV_FILE" "$1")" ]; then
+                printf '  %-38s %s\n' "$1" "set${2:-}"
+              else
+                printf '  %-38s %s\n' "$1" "<none>"
+              fi
+            }
             echo "── Effective feature configuration ──────────────────────────────"
-            printf '  %-38s %s\n' \
-              "COD_ENABLED"                  "${COD_ENABLED:-<unset>}" \
-              "COD_COUNTRIES"                "${COD_COUNTRIES:-<empty = every market>}" \
-              "COD_MAX_ORDER_AED"            "${COD_MAX_ORDER_AED:-<unset>}" \
-              "VAT_RATE_PERCENT"             "${VAT_RATE_PERCENT:-<unset>}" \
-              "VAT_COUNTRIES"                "${VAT_COUNTRIES:-<empty = every market>}" \
-              "DELIVERY_FLAT_FEE_AED"        "${DELIVERY_FLAT_FEE_AED:-<unset>}" \
-              "DELIVERY_FREE_SHIPPING_AED"   "${DELIVERY_FREE_SHIPPING_THRESHOLD_AED:-<unset>}" \
-              "DELIVERY_EXPRESS_ENABLED"     "${DELIVERY_EXPRESS_ENABLED:-<unset>}" \
-              "ENFORCE_PRODUCT_STOCK"        "${ENFORCE_PRODUCT_STOCK:-<unset>}" \
-              "QUIQUP_ENABLED"               "${QUIQUP_ENABLED:-<unset>}" \
-              "QUIQUP_DISPATCH_ENABLED"      "${QUIQUP_DISPATCH_ENABLED:-<unset>}" \
-              "QUIQUP_ALLOW_PRODUCTION_WRITES" "${QUIQUP_ALLOW_PRODUCTION_WRITES:-<unset>}" \
-              "QUIQUP_DISPATCH_RELEASE_ON_PACKAGING" "${QUIQUP_DISPATCH_RELEASE_ON_PACKAGING:-<unset>}" \
-              "QUIQUP_DISPATCH_AUTO_READY"   "${QUIQUP_DISPATCH_AUTO_READY:-<unset>}" \
-              "JWT_ACCESS_TOKEN_MINUTES"     "${JWT_ACCESS_TOKEN_MINUTES:-<unset>}" \
-              "MFA_ENABLED"                  "${MFA_ENABLED:-<unset>}"
+            show COD_ENABLED
+            show COD_COUNTRIES "<empty = every market>"
+            show COD_MAX_ORDER_AED
+            show PAYMENTS_CART_FIRST_ENABLED
+            show PROMO_AMOUNT_CURRENCY "<empty = raw numbers>"
+            show VAT_RATE_PERCENT
+            show VAT_COUNTRIES "<empty = every market>"
+            show DELIVERY_FLAT_FEE_AED
+            show DELIVERY_FREE_SHIPPING_THRESHOLD_AED
+            show DELIVERY_EXPRESS_ENABLED
+            show ENFORCE_PRODUCT_STOCK
+            show QUIQUP_ENABLED
+            show QUIQUP_DISPATCH_ENABLED
+            show QUIQUP_ALLOW_PRODUCTION_WRITES
+            show QUIQUP_DISPATCH_RELEASE_ON_PACKAGING
+            show QUIQUP_DISPATCH_AUTO_READY
+            show JWT_ACCESS_TOKEN_MINUTES
+            show RBAC_STRICT_PERMISSIONS
+            show AUTH_SIGNUP_REQUIRE_NONCE
+            show PAYMOB_STRICT_PAID_CHECK
+            show MFA_ENABLED
+            show_set MFA_EXEMPT_EMAILS " (see the app's start-up log)"
+            show_set MFA_EXEMPT_KEY
+            show STRIPE_ENABLED
+            show_set STRIPE_SECRET_KEY
+            show DISTRIBUTOR_CATALOG_SYNC_ENABLED
+            show DISTRIBUTOR_ERP_SYNC_ORDERS
             echo "─────────────────────────────────────────────────────────────────"
 
             docker image prune -f --filter "until=24h" || true
-            docker compose -f docker-compose.app.yml ps
+            dc -f docker-compose.app.yml ps

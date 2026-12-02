@@ -220,7 +220,7 @@ class CheckoutRepricingTest {
         int reprice = source.indexOf("repriceForCheckout(cart, cartItems, phase);", createOrder);
         int reuse = source.indexOf("CheckoutIdentity.isSameCheckout(", createOrder);
         int fulfilment = source.indexOf("resolveFulfilment(userId", createOrder);
-        int subtotal = source.indexOf("BigDecimal subtotal = cart.getTotalPrice();", createOrder);
+        int subtotal = source.indexOf("BigDecimal subtotal = CartLinePricing.subtotalOf(cartItems);", createOrder);
 
         assertTrue(reprice > 0, "createOrder must re-price the basket — if this was renamed, "
                 + "rename it here rather than deleting the guard");
@@ -229,7 +229,7 @@ class CheckoutRepricingTest {
                         + "cart whose sale has ended matches the prior order on the STAMPED subtotal and "
                         + "per-line prices, is returned at the old sale price, and never reaches this check.");
         assertTrue(reprice < fulfilment,
-                "and above resolveFulfilment, which puts cart.getTotalPrice() through the free-delivery "
+                "and above resolveFulfilment, which puts the subtotal through the free-delivery "
                         + "threshold — a fee quoted from a total that is about to change is the same bug one "
                         + "field over");
         assertTrue(reprice < subtotal, "and above the subtotal the order is actually priced from");

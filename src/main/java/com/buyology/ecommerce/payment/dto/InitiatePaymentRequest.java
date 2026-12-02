@@ -2,6 +2,7 @@ package com.buyology.ecommerce.payment.dto;
 
 import com.buyology.ecommerce.payment.enums.PaymentMethodType;
 import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 
@@ -26,13 +27,20 @@ public class InitiatePaymentRequest {
     // Delivery method is now auto-determined by the backend based on store proximity
     private String deliveryMethod;
 
+    // Bounded for the same reason as amount: toPlainString() writes this into the order metadata.
+    @Digits(integer = 13, fraction = 64)
     private java.math.BigDecimal shippingFee;
 
     @NotNull
     private PaymentMethodType methodType;
 
+    // @Digits is what stops "1e500000000" here, ahead of CurrencyExchangeService's own check:
+    // PaymentService subtracts the order total from this figure to log a mismatch, and lining up
+    // those scales is as slow as rounding would be. The fraction limit is wide on purpose, because
+    // clients send String(number) and a basket summed in JavaScript carries float noise.
     @NotNull
     @DecimalMin("0.01")
+    @Digits(integer = 13, fraction = 64)
     private BigDecimal amount;
 
     @NotNull

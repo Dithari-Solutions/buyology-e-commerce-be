@@ -19,6 +19,8 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
+import com.buyology.ecommerce.infrastructure.web.ClientIpResolver;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -31,6 +33,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -42,12 +45,12 @@ public class RateLimitingFilter extends OncePerRequestFilter {
     private final LettuceConnectionFactory connectionFactory;
     private final ObjectMapper objectMapper;
 
-    // Whether X-Forwarded-For can be trusted (only when behind a trusted reverse proxy).
-    // Defaults to false so a direct client cannot spoof its IP to mint fresh buckets.
-    private final boolean trustForwardedHeaders;
+    // Which address a request is counted against, and how far forwarded headers are believed.
+    // Untrusting by default, so a direct client cannot spoof its IP to mint fresh buckets.
+    private final ClientIpResolver clientIpResolver;
 
-    // Shared secret that lets trusted server-to-server clients (e.g. the n8n
-    // product-integration workflow) bypass throttling. Blank = bypass disabled.
+    // Shared secret that lets the n8n product-integration workflow past throttling on the
+    // product admin paths, and nowhere else. Blank = bypass disabled.
     private final String rateLimitBypassKey;
 
     // Lazily initialized; retries every 30 s if Redis is unavailable
@@ -59,6 +62,14 @@ public class RateLimitingFilter extends OncePerRequestFilter {
     // brute-force protection survives a Redis outage (fail-closed-ish, not fail-open).
     // Per-instance only — acceptable degraded mode until Redis recovers.
     private final ConcurrentHashMap<String, Bucket> localBuckets = new ConcurrentHashMap<>();
+
+    /** What the service key covers, each with everything below it. See {@link #bypassesThrottle}. */
+    private static final List<String> PRODUCT_ADMIN_PATHS = List.of(
+            "/api/admin/product",
+            "/api/admin/product-imports",
+            "/api/admin/specs",
+            "/api/admin/spec-codes",
+            "/api/admin/brand");
 
     /**
      * Per-minute ceiling for the ADMIN tier, overridable without a code deploy. The dashboard's real
@@ -79,16 +90,29 @@ public class RateLimitingFilter extends OncePerRequestFilter {
     private final int publicPerMinute;
     private final int authRefreshPerMinute;
 
+    /** For tests: trusting forwarded headers from any peer, or not at all. */
     public RateLimitingFilter(LettuceConnectionFactory connectionFactory,
                               ObjectMapper objectMapper,
-                              @Value("${app.trust-forwarded-headers:false}") boolean trustForwardedHeaders,
+                              boolean trustForwardedHeaders,
+                              String rateLimitBypassKey,
+                              int adminPerMinute,
+                              int publicPerMinute,
+                              int authRefreshPerMinute) {
+        this(connectionFactory, objectMapper, new ClientIpResolver(trustForwardedHeaders, "", ""),
+                rateLimitBypassKey, adminPerMinute, publicPerMinute, authRefreshPerMinute);
+    }
+
+    @Autowired
+    public RateLimitingFilter(LettuceConnectionFactory connectionFactory,
+                              ObjectMapper objectMapper,
+                              ClientIpResolver clientIpResolver,
                               @Value("${app.rate-limit.bypass-key:}") String rateLimitBypassKey,
                               @Value("${app.rate-limit.admin-per-minute:0}") int adminPerMinute,
                               @Value("${app.rate-limit.public-per-minute:0}") int publicPerMinute,
                               @Value("${app.rate-limit.auth-refresh-per-minute:0}") int authRefreshPerMinute) {
         this.connectionFactory = connectionFactory;
         this.objectMapper = objectMapper;
-        this.trustForwardedHeaders = trustForwardedHeaders;
+        this.clientIpResolver = clientIpResolver;
         this.rateLimitBypassKey = rateLimitBypassKey;
         this.adminPerMinute = adminPerMinute;
         this.publicPerMinute = publicPerMinute;
@@ -126,9 +150,9 @@ public class RateLimitingFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
-        String path = request.getRequestURI();
+        String path = routingPath(request);
 
-        if (isExcluded(path) || isTrustedService(request)) {
+        if (isExcluded(path) || bypassesThrottle(request, path)) {
             filterChain.doFilter(request, response);
             return;
         }
@@ -173,6 +197,22 @@ public class RateLimitingFilter extends OncePerRequestFilter {
                 filterChain.doFilter(request, response);
             }
         }
+    }
+
+    /**
+     * The path Spring routes this request on, which is the one the tier has to be chosen from.
+     *
+     * <p>Not {@code getRequestURI()}: that is the raw URI, still percent-encoded, while the servlet path
+     * has been decoded and normalised by the container. {@code /%61uth/signin} reaches the sign-in
+     * handler but matched nothing in {@link #determineTier}, so encoding one letter moved a credential
+     * call from 5 a minute into the public tier. The raw URI is only a fallback for a request with no
+     * servlet mapping, which is a mock request in a test.
+     */
+    static String routingPath(HttpServletRequest request) {
+        String servletPath = request.getServletPath();
+        String pathInfo = request.getPathInfo();
+        String path = (servletPath == null ? "" : servletPath) + (pathInfo == null ? "" : pathInfo);
+        return path.isEmpty() ? request.getRequestURI() : path;
     }
 
     /**
@@ -250,12 +290,28 @@ public class RateLimitingFilter extends OncePerRequestFilter {
     }
 
     /**
-     * Trusted server-to-server clients (e.g. the n8n product-integration workflow)
-     * bypass throttling by presenting the shared service key in the X-Service-Key
-     * header. Compared in constant time; a blank/unset key disables the bypass.
+     * The n8n product-integration workflow skips throttling on the product admin paths by presenting
+     * the shared service key in the X-Service-Key header. Those are the bulk calls the key exists for.
+     * It deliberately reaches nothing else: running ahead of tier selection with no path limit, a
+     * leaked key meant unlimited password, OTP and assistant calls, and the workflow signs in through
+     * the credential tier at its ordinary limit like everybody else.
      * NOTE: this only skips THROTTLING — the endpoint's JWT auth still applies, so
-     * the caller must still be an authenticated admin/supplier.
+     * the caller must still be an authenticated admin.
      */
+    boolean bypassesThrottle(HttpServletRequest request, String path) {
+        return isProductAdminPath(path) && isTrustedService(request);
+    }
+
+    private static boolean isProductAdminPath(String path) {
+        for (String root : PRODUCT_ADMIN_PATHS) {
+            if (path.equals(root) || path.startsWith(root + "/")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Compared in constant time; a blank/unset key disables the bypass. */
     private boolean isTrustedService(HttpServletRequest request) {
         if (rateLimitBypassKey == null || rateLimitBypassKey.isBlank()) return false;
         String provided = request.getHeader("X-Service-Key");
@@ -302,6 +358,9 @@ public class RateLimitingFilter extends OncePerRequestFilter {
      */
     // Package-private so RateLimitingFilterSubjectTest can pin the tier-by-tier behaviour.
     String resolveBucketSubject(RateLimitTier tier, String clientIp) {
+        if (tier == RateLimitTier.DISTRIBUTOR) {
+            return distributorSubject(clientIp);
+        }
         if (tier != RateLimitTier.ADMIN) {
             return clientIp;
         }
@@ -324,18 +383,30 @@ public class RateLimitingFilter extends OncePerRequestFilter {
      *
      * <p>Keyed on {@code ROLE_ADMIN} / {@code ROLE_SUPERADMIN} rather than on the specific job roles
      * (MARKETING, PROCUREMENT, REPAIR, STORE_ADMIN, …) because {@code JwtAuthenticationFilter} derives
-     * {@code ROLE_<USER_TYPE>} for every account, so every dashboard user carries {@code ROLE_ADMIN}
-     * whatever their role is, and a shopper carries {@code ROLE_CUSTOMER}. Enumerating job roles here
-     * would silently drop any role added later back into the shared bucket.
+     * {@code ROLE_<USER_TYPE>} for every account, so staff carry {@code ROLE_ADMIN} whatever their role
+     * is, and a shopper carries {@code ROLE_CUSTOMER}. Enumerating job roles here would silently drop
+     * any role added later back into the shared bucket. Suppliers are the exception the filter does not
+     * grant {@code ROLE_ADMIN} to, and their product form reads its lookups from this tier.
      */
     private static boolean isAdminSide(Authentication auth) {
         for (var authority : auth.getAuthorities()) {
             String value = authority.getAuthority();
-            if ("ROLE_ADMIN".equals(value) || "ROLE_SUPERADMIN".equals(value)) {
+            if ("ROLE_ADMIN".equals(value) || "ROLE_SUPERADMIN".equals(value) || "ROLE_SUPPLIER".equals(value)) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** A distributor member's own bucket, keyed on the account; anyone else stays on the IP. */
+    private static String distributorSubject(String clientIp) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth.getName() == null || "anonymousUser".equals(auth.getName())) {
+            return clientIp;
+        }
+        boolean distributor = auth.getAuthorities().stream()
+                .anyMatch(authority -> "ROLE_DISTRIBUTOR".equals(authority.getAuthority()));
+        return distributor ? "d:" + auth.getName() : clientIp;
     }
 
     private static long capacityOf(BucketConfiguration configuration) {
@@ -343,16 +414,10 @@ public class RateLimitingFilter extends OncePerRequestFilter {
     }
 
     private String resolveClientIp(HttpServletRequest request) {
-        // Only trust X-Forwarded-For when explicitly configured (i.e. behind a trusted
-        // reverse proxy). Otherwise a client could spoof the header to get a fresh
-        // rate-limit bucket on every request and bypass throttling entirely.
-        if (trustForwardedHeaders) {
-            String xff = request.getHeader("X-Forwarded-For");
-            if (xff != null && !xff.isBlank()) {
-                return xff.split(",")[0].strip();
-            }
-        }
-        return request.getRemoteAddr();
+        // Forwarded headers only count as far as ClientIpResolver is configured to believe them.
+        // The leftmost X-Forwarded-For value, which this used to take, is the one the client types,
+        // so any caller could get a fresh rate-limit bucket on every request.
+        return clientIpResolver.resolve(request);
     }
 
     RateLimitTier determineTier(String path) {
@@ -382,22 +447,33 @@ public class RateLimitingFilter extends OncePerRequestFilter {
                 // and spends money on every call, and its path contains neither "send-otp" nor
                 // "verify-otp", so it was falling through to the 300/min public tier.
                 || path.startsWith("/api/verify/")
-                || path.startsWith("/api/membership/auth/")) { // B2B token-gated password setup
+                || path.startsWith("/api/membership/auth/")   // B2B token-gated password setup
+                // Distributor sign-in and its invite (set-password) link: credential guessing targets.
+                || path.startsWith("/api/distributor/auth/")) {
             return RateLimitTier.AUTH_SENSITIVE;
         }
         // Before the /auth/ catch-all, or refresh lands in AUTH_GENERAL's 10/min — which, with a
         // single shared bucket for the whole platform, logged people out on an ordinary reload.
-        if (path.equals("/auth/refresh")) {
+        // Sign-out sits under the same path because the refresh cookie is only sent there.
+        if (path.equals("/auth/refresh") || path.equals("/auth/refresh/logout")) {
             return RateLimitTier.AUTH_REFRESH;
         }
+        // Its own bucket. In AUTH_GENERAL it shared one budget with sign-out, the social sign-in callbacks
+        // and the two-factor steps under /auth/mfa/, so a script spamming the public partner form could
+        // keep every admin from finishing two-factor sign-in.
         if (path.equals("/api/partnership/requests")) {
-            return RateLimitTier.AUTH_GENERAL;
+            return RateLimitTier.PARTNERSHIP_FORM;
         }
         if (path.startsWith("/auth/")) {
             return RateLimitTier.AUTH_GENERAL;
         }
         if (path.startsWith("/api/admin/")) {
             return RateLimitTier.ADMIN;
+        }
+        // The distributor dashboard: a per-account budget like the staff dashboard's, instead of a share of
+        // the platform-wide PUBLIC bucket (every tier but these two is keyed on the proxy's address).
+        if (path.startsWith("/api/distributor/")) {
+            return RateLimitTier.DISTRIBUTOR;
         }
         // The visitor beacon fires once per page view, so leaving it in the PUBLIC tier would make
         // every page cost two tokens and roughly halve the browsing budget of a shared/NAT'd IP.
@@ -420,7 +496,8 @@ public class RateLimitingFilter extends OncePerRequestFilter {
         // the key is the proxy's address), and a 429 there is a paid order that never learns it was
         // paid, with no log line to show it. Throttled still — the webhook is unauthenticated and
         // stores what it rejects — just never starved by browsing.
-        if (path.equals("/api/payments/webhook") || path.equals("/api/payments/confirm-redirect")) {
+        if (path.equals("/api/payments/webhook") || path.equals("/api/payments/confirm-redirect")
+                || path.equals("/api/payments/stripe/webhook")) {
             return RateLimitTier.PAYMENT_CALLBACK;
         }
         // The public warranty checker. Serials are 60 random bits, so this is not about guessing:
@@ -446,6 +523,16 @@ public class RateLimitingFilter extends OncePerRequestFilter {
         // 10 req/min — Google OAuth and other auth flows
         AUTH_GENERAL {
             
+            BucketConfiguration buildConfiguration() {
+                return BucketConfiguration.builder()
+                        .addLimit(Bandwidth.builder().capacity(10).refillGreedy(10, Duration.ofMinutes(1)).build())
+                        .build();
+            }
+        },
+
+        // 10 req/min — the public partner application form, apart from every sign-in tier (see determineTier).
+        PARTNERSHIP_FORM {
+
             BucketConfiguration buildConfiguration() {
                 return BucketConfiguration.builder()
                         .addLimit(Bandwidth.builder().capacity(10).refillGreedy(10, Duration.ofMinutes(1)).build())
@@ -496,6 +583,16 @@ public class RateLimitingFilter extends OncePerRequestFilter {
         // 300/min is ~5 req/s sustained per admin: comfortable for parallel page loads and badge
         // polling, still low enough to stop a runaway client loop.
         ADMIN {
+
+            BucketConfiguration buildConfiguration() {
+                return BucketConfiguration.builder()
+                        .addLimit(Bandwidth.builder().capacity(300).refillGreedy(300, Duration.ofMinutes(1)).build())
+                        .build();
+            }
+        },
+
+        // 300 req/min per distributor member — the distributor dashboard, sized like the staff dashboard.
+        DISTRIBUTOR {
 
             BucketConfiguration buildConfiguration() {
                 return BucketConfiguration.builder()
@@ -589,7 +686,8 @@ public class RateLimitingFilter extends OncePerRequestFilter {
          * throttling a page of products is not worth an outage.
          */
         boolean needsLocalFallback() {
-            return isAuthSensitive() || this == ANALYTICS_BEACON || this == ASSISTANT;
+            // The partner form saves a row and can send an email per request, like the beacon writes one.
+            return isAuthSensitive() || this == ANALYTICS_BEACON || this == ASSISTANT || this == PARTNERSHIP_FORM;
         }
     }
 }

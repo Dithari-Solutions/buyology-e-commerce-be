@@ -36,6 +36,11 @@ public class SupplierApplicationResponse {
     private UUID supplierId;
     /** Whether the approved supplier has set their sign-in password. Null when not approved yet. */
     private Boolean passwordSet;
+    /**
+     * The approved supplier's account ({@code users.id}), which the SUPERADMIN-only two-factor reset
+     * ({@code POST /api/admin/users/{userId}/mfa/reset}) takes. Null when not approved yet.
+     */
+    private UUID userId;
 
     public static SupplierApplicationResponse from(SupplierApplication app, String tradeLicenseUrl) {
         return from(app, tradeLicenseUrl, null);
@@ -50,8 +55,18 @@ public class SupplierApplicationResponse {
             String tradeLicenseUrl,
             UUID supplierId,
             Boolean passwordSet) {
+        return from(app, tradeLicenseUrl, supplierId, passwordSet, null);
+    }
+
+    public static SupplierApplicationResponse from(
+            SupplierApplication app,
+            String tradeLicenseUrl,
+            UUID supplierId,
+            Boolean passwordSet,
+            UUID userId) {
         SupplierApplicationResponse r = new SupplierApplicationResponse();
         r.supplierId = supplierId;
+        r.userId = userId;
         r.id = app.getId();
         r.fullName = app.getFullName();
         r.businessName = app.getBusinessName();
@@ -110,4 +125,5 @@ public class SupplierApplicationResponse {
     public Instant getCreatedAt() { return createdAt; }
     public UUID getSupplierId() { return supplierId; }
     public Boolean getPasswordSet() { return passwordSet; }
+    public UUID getUserId() { return userId; }
 }

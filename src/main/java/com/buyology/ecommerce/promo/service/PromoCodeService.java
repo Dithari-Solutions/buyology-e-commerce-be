@@ -1,7 +1,10 @@
 package com.buyology.ecommerce.promo.service;
 
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
+import com.buyology.ecommerce.cart.repository.CartItemRepository;
+import com.buyology.ecommerce.cart.repository.OpenCartLine;
 import com.buyology.ecommerce.common.service.EmailService;
+import com.buyology.ecommerce.currency.service.CurrencyExchangeService;
 import com.buyology.ecommerce.notification.service.PushNotificationService;
 import com.buyology.ecommerce.promo.domain.DiscountType;
 import com.buyology.ecommerce.promo.domain.PromoCode;
@@ -20,6 +23,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
@@ -53,6 +57,17 @@ public class PromoCodeService {
     private final TokenRedemptionConfigRepository tokenConfigRepo;
     private final UserProfilesRepository userProfilesRepo;
     private final ProductRepository productRepository;
+    private final CartItemRepository cartItemRepository;
+    private final CurrencyExchangeService currencyExchangeService;
+    /**
+     * The currency a code's FIXED value and minimum are written in, or blank when nobody has said.
+     * See {@code promo.amount-currency} in application-prod.properties for why blank is the default.
+     */
+    private final String amountCurrency;
+
+    /** One basket line, as a promo code needs to see it. */
+    public record PromoLine(UUID productId, BigDecimal lineTotal) {
+    }
 
     public PromoCodeService(PromoCodeRepository promoCodeRepo,
                             PromoCodeUsageRepository usageRepo,
@@ -63,7 +78,10 @@ public class PromoCodeService {
                             ObjectMapper objectMapper,
                             TokenRedemptionConfigRepository tokenConfigRepo,
                             UserProfilesRepository userProfilesRepo,
-                            ProductRepository productRepository) {
+                            ProductRepository productRepository,
+                            CartItemRepository cartItemRepository,
+                            CurrencyExchangeService currencyExchangeService,
+                            @Value("${promo.amount-currency:}") String amountCurrency) {
         this.promoCodeRepo = promoCodeRepo;
         this.usageRepo = usageRepo;
         this.userRepo = userRepo;
@@ -74,13 +92,119 @@ public class PromoCodeService {
         this.tokenConfigRepo = tokenConfigRepo;
         this.userProfilesRepo = userProfilesRepo;
         this.productRepository = productRepository;
+        this.cartItemRepository = cartItemRepository;
+        this.currencyExchangeService = currencyExchangeService;
+        this.amountCurrency = amountCurrency == null ? "" : amountCurrency.trim().toUpperCase(Locale.ROOT);
     }
 
     // ── Customer: validate promo code ────────────────────────────────────────
 
+    /**
+     * The preview a checkout shows before the order exists.
+     *
+     * <p>All a client sends is a total and some product ids, and an installed app cannot be made to
+     * send more, so the rest is read from the shopper's own open cart. It has to come to the figure
+     * {@link #validateForOrder} will: a preview that promises more than the order grants is a customer
+     * charged more than the screen said.
+     */
     public ValidatePromoCodeResponse validateAndCalculate(String code, UUID userId,
                                                          BigDecimal orderAmount,
                                                          List<UUID> productIds) {
+        return evaluate(code, userId, orderAmount, new PreviewBasket(userId, orderAmount, productIds));
+    }
+
+    /** The same rules on the real thing: the order's own lines, in the order's own currency. */
+    public ValidatePromoCodeResponse validateForOrder(String code, UUID userId, BigDecimal subtotal,
+                                                      String currency, List<PromoLine> lines) {
+        return evaluate(code, userId, subtotal, new OrderBasket(currency, lines));
+    }
+
+    /** What a code is judged against. An order knows all of this; a preview has to work it out. */
+    private interface Basket {
+        String currency();
+
+        List<UUID> productIds();
+
+        /** What the lines of these products add up to. */
+        BigDecimal amountOf(Set<UUID> products);
+    }
+
+    private record OrderBasket(String currency, List<PromoLine> lines) implements Basket {
+
+        @Override
+        public List<UUID> productIds() {
+            return lines.stream().map(PromoLine::productId).distinct().toList();
+        }
+
+        @Override
+        public BigDecimal amountOf(Set<UUID> products) {
+            return lines.stream()
+                    .filter(line -> products.contains(line.productId()))
+                    .map(PromoLine::lineTotal)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+        }
+    }
+
+    /** Reads the cart only when a code actually needs it, so a plain 10% code costs no query. */
+    private final class PreviewBasket implements Basket {
+
+        private final UUID userId;
+        private final BigDecimal orderAmount;
+        private final List<UUID> requested;
+        private List<OpenCartLine> cartLines;
+
+        PreviewBasket(UUID userId, BigDecimal orderAmount, List<UUID> requested) {
+            this.userId = userId;
+            this.orderAmount = orderAmount;
+            this.requested = requested;
+        }
+
+        /** Rows arrive newest cart first; only that cart is this basket. */
+        private List<OpenCartLine> cartLines() {
+            if (cartLines == null) {
+                List<OpenCartLine> rows = cartItemRepository.findOpenCartLinesByUserId(userId);
+                UUID newest = rows.isEmpty() ? null : rows.get(0).cartId();
+                cartLines = rows.stream().filter(row -> row.cartId().equals(newest)).toList();
+            }
+            return cartLines;
+        }
+
+        @Override
+        public String currency() {
+            return cartLines().stream()
+                    .map(OpenCartLine::currency)
+                    .filter(Objects::nonNull)
+                    .findFirst()
+                    .or(() -> userProfilesRepo.findByUserId(userId).map(UserProfiles::getPreferredCurrency))
+                    .orElse(amountCurrency);
+        }
+
+        @Override
+        public List<UUID> productIds() {
+            return requested != null && !requested.isEmpty()
+                    ? requested
+                    : cartLines().stream().map(OpenCartLine::productId).distinct().toList();
+        }
+
+        /**
+         * When everything asked about is eligible the client's total is the answer, and that is the
+         * only way to answer for Buy Now, whose one product is not in any cart. Only a mixed basket
+         * needs the split, and a mixed basket is always a real cart.
+         */
+        @Override
+        public BigDecimal amountOf(Set<UUID> products) {
+            if (products.containsAll(productIds())) {
+                return orderAmount;
+            }
+            return cartLines().stream()
+                    .filter(line -> products.contains(line.productId()))
+                    .map(OpenCartLine::lineTotal)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add)
+                    .min(orderAmount);
+        }
+    }
+
+    private ValidatePromoCodeResponse evaluate(String code, UUID userId, BigDecimal orderAmount, Basket basket) {
         Optional<PromoCode> opt = promoCodeRepo.findByCodeIgnoreCaseAndIsActiveTrue(code);
         if (opt.isEmpty()) {
             return ValidatePromoCodeResponse.invalid("Promo code not found or inactive");
@@ -109,9 +233,23 @@ public class PromoCodeService {
             }
         }
 
-        if (pc.getMinimumOrderAmount() != null && orderAmount.compareTo(pc.getMinimumOrderAmount()) < 0) {
-            return ValidatePromoCodeResponse.invalid(
-                    "Minimum order amount of " + pc.getMinimumOrderAmount() + " required");
+        BigDecimal minimum;
+        BigDecimal fixedValue;
+        try {
+            minimum = inOrderCurrency(pc.getMinimumOrderAmount(), basket);
+            fixedValue = pc.getDiscountType() == DiscountType.PERCENTAGE
+                    ? null : inOrderCurrency(pc.getDiscountValue(), basket);
+        } catch (IllegalStateException noRate) {
+            // No usable rate. Guessing is how a code ends up worth the wrong amount, and the customer
+            // loses nothing that a retry will not give back.
+            log.warn("[PROMO] Code {} could not be converted for this basket: {}", pc.getCode(), noRate.getMessage());
+            return ValidatePromoCodeResponse.invalid("This promo code can't be applied right now. Please try again shortly.");
+        }
+
+        if (minimum != null && orderAmount.compareTo(minimum) < 0) {
+            boolean converted = pc.getMinimumOrderAmount().compareTo(minimum) != 0;
+            return ValidatePromoCodeResponse.invalid("Minimum order amount of " + minimum
+                    + (converted ? " " + basket.currency() : "") + " required");
         }
 
         boolean atTotalLimit = pc.getMaxUsesTotal() != null
@@ -135,32 +273,72 @@ public class PromoCodeService {
                     : "You have already used this promo code the maximum number of times");
         }
 
-        if (pc.getApplicableProductIds() != null && productIds != null && !productIds.isEmpty()) {
-            List<UUID> allowedProducts = parseUuidList(pc.getApplicableProductIds());
+        // Which lines the code covers. A line has to pass every restriction the code states: each
+        // field is documented as "null means all", which makes each one a further limit, not an
+        // alternative.
+        List<UUID> allowedProducts = parseUuidList(pc.getApplicableProductIds());
+        List<UUID> allowedCategories = parseUuidList(pc.getApplicableCategoryIds());
+        boolean restricted = !allowedProducts.isEmpty() || !allowedCategories.isEmpty();
+        Set<UUID> eligible = null;
+        if (restricted) {
+            eligible = new HashSet<>(basket.productIds());
             if (!allowedProducts.isEmpty()) {
-                boolean hasMatch = productIds.stream().anyMatch(allowedProducts::contains);
-                if (!hasMatch) {
-                    return ValidatePromoCodeResponse.invalid("Promo code is not applicable to the selected products");
-                }
+                eligible.retainAll(allowedProducts);
+            }
+            if (!allowedCategories.isEmpty() && !eligible.isEmpty()) {
+                eligible.retainAll(productsInCategories(List.copyOf(eligible), allowedCategories));
+            }
+            if (eligible.isEmpty()) {
+                return ValidatePromoCodeResponse.invalid("Promo code is not applicable to the selected products");
             }
         }
 
         // Excluded categories (e.g. WELCOME10 cannot be used on laptops): reject the whole
-        // order if any item belongs to an excluded category.
-        if (pc.getExcludedCategoryIds() != null && productIds != null && !productIds.isEmpty()) {
-            List<UUID> excludedCategories = parseUuidList(pc.getExcludedCategoryIds());
-            if (!excludedCategories.isEmpty()) {
-                List<UUID> orderCategoryIds = productRepository.findCategoryIdsByProductIds(productIds);
-                boolean hasExcluded = orderCategoryIds.stream().anyMatch(excludedCategories::contains);
-                if (hasExcluded) {
-                    return ValidatePromoCodeResponse.invalid(
-                            "This promo code can't be used on some items in your order (e.g. laptops)");
+        // order if any item belongs to, or sits under, an excluded category.
+        List<UUID> excludedCategories = parseUuidList(pc.getExcludedCategoryIds());
+        if (!excludedCategories.isEmpty() && !basket.productIds().isEmpty()
+                && !productsInCategories(basket.productIds(), excludedCategories).isEmpty()) {
+            return ValidatePromoCodeResponse.invalid(
+                    "This promo code can't be used on some items in your order (e.g. laptops)");
+        }
+
+        // The discount runs on the lines the code covers and nothing else. It used to run on the whole
+        // subtotal once one line matched, so 50% off a 20 AED accessory took 50% off the laptop beside
+        // it. The minimum above stays on the whole basket: it is about the size of the order.
+        BigDecimal covered = restricted ? basket.amountOf(eligible) : orderAmount;
+        if (covered.signum() <= 0) {
+            return ValidatePromoCodeResponse.invalid("Promo code is not applicable to the selected products");
+        }
+        BigDecimal discount = calculateDiscount(pc, covered, fixedValue);
+        return ValidatePromoCodeResponse.valid(pc.getId(), discount, pc.getDiscountType(), pc.getDiscountValue());
+    }
+
+    /** The products that sit in, or anywhere under, one of these categories. */
+    private Set<UUID> productsInCategories(List<UUID> productIds, List<UUID> categories) {
+        Set<UUID> matching = new HashSet<>();
+        for (Object[] lineage : productRepository.findCategoryLineageByProductIds(productIds)) {
+            for (int level = 1; level < lineage.length; level++) {
+                if (lineage[level] != null && categories.contains(lineage[level])) {
+                    matching.add((UUID) lineage[0]);
+                    break;
                 }
             }
         }
+        return matching;
+    }
 
-        BigDecimal discount = calculateDiscount(pc, orderAmount);
-        return ValidatePromoCodeResponse.valid(pc.getId(), discount, pc.getDiscountType(), pc.getDiscountValue());
+    /**
+     * A code's amount in the basket's currency, or the amount as written when no currency has been
+     * declared for codes. The two only differ once {@code promo.amount-currency} is set.
+     */
+    private BigDecimal inOrderCurrency(BigDecimal amount, Basket basket) {
+        if (amount == null || amountCurrency.isEmpty()) {
+            return amount;
+        }
+        String currency = basket.currency();
+        return currency == null || amountCurrency.equalsIgnoreCase(currency)
+                ? amount
+                : currencyExchangeService.convert(amount, amountCurrency, currency);
     }
 
     /**
@@ -369,7 +547,29 @@ public class PromoCodeService {
         pc.setMaxUsesPerCustomer(req.getMaxUsesPerCustomer());
         pc.setExpiresAt(req.getExpiresAt());
         pc.setDescription(req.getDescription());
+
+        // An admin who narrowed a code used to be told it had worked while the old rules stayed.
+        //
+        // Absent means "leave it", and that is not a convenience: the dashboard's edit form sends none
+        // of these four fields. If absent meant "clear", every edit of WELCOME10 from the dashboard
+        // would quietly take off its laptop exclusion and its signup window. An empty list clears.
+        if (req.getApplicableProductIds() != null) {
+            pc.setApplicableProductIds(jsonOrNull(req.getApplicableProductIds()));
+        }
+        if (req.getApplicableCategoryIds() != null) {
+            pc.setApplicableCategoryIds(jsonOrNull(req.getApplicableCategoryIds()));
+        }
+        if (req.getExcludedCategoryIds() != null) {
+            pc.setExcludedCategoryIds(jsonOrNull(req.getExcludedCategoryIds()));
+        }
+        if (req.getValidDaysFromSignup() != null) {
+            pc.setValidDaysFromSignup(req.getValidDaysFromSignup());
+        }
         return toResponse(promoCodeRepo.save(pc));
+    }
+
+    private String jsonOrNull(List<UUID> ids) {
+        return ids.isEmpty() ? null : toJson(ids);
     }
 
     @Transactional
@@ -620,19 +820,23 @@ public class PromoCodeService {
         }
     }
 
-    private BigDecimal calculateDiscount(PromoCode pc, BigDecimal orderAmount) {
+    /**
+     * @param covered    what the lines this code applies to add up to
+     * @param fixedValue a FIXED code's value in the basket's currency; unused for a percentage
+     */
+    private BigDecimal calculateDiscount(PromoCode pc, BigDecimal covered, BigDecimal fixedValue) {
         BigDecimal discount;
         if (pc.getDiscountType() == DiscountType.PERCENTAGE) {
-            discount = orderAmount.multiply(pc.getDiscountValue())
+            discount = covered.multiply(pc.getDiscountValue())
                     .divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
         } else {
-            discount = pc.getDiscountValue();
+            discount = fixedValue;
         }
-        // Clamp to [0, orderAmount]: a discount can never be negative nor exceed the order total.
+        // Clamp to [0, covered]: a discount can never be negative nor exceed the lines it applies to.
         if (discount.compareTo(BigDecimal.ZERO) < 0) {
             return BigDecimal.ZERO;
         }
-        return discount.min(orderAmount);
+        return discount.min(covered);
     }
 
     private PromoCodeResponse toResponse(PromoCode pc) {

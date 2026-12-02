@@ -40,6 +40,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Generates revenue export files (CSV / XLSX), archives them in Contabo object
@@ -47,6 +48,11 @@ import java.util.UUID;
  */
 @Service
 public class RevenueExportService {
+
+    /** The characters a spreadsheet may read as the start of a formula when they open a cell. */
+    private static final String FORMULA_TRIGGERS = "=+-@\t\r\n";
+    /** Any form String.valueOf(BigDecimal) can print, exponent included. */
+    private static final Pattern PLAIN_NUMBER = Pattern.compile("-?\\d+(\\.\\d+)?(E[+-]?\\d+)?");
 
     private final RevenueService revenueService;
     private final RevenueExportRepository exportRepository;
@@ -70,7 +76,7 @@ public class RevenueExportService {
                                                 LocalDate from, LocalDate to, UUID storeId) {
         RevenueReportResponse report = revenueService.platformReport(period, from, to, storeId);
         Tabular data = reportToTabular(report, "Period");
-        String title = storeId != null ? "Buyology Platform Revenue (Store)" : "Buyology Platform Revenue";
+        String title = storeId != null ? "Dithari Platform Revenue (Store)" : "Dithari Platform Revenue";
         return generateAndStore(RevenueExportType.PLATFORM, format, report.period(),
                 report.from(), report.to(), null, "platform-revenue",
                 title, pdfMetaOf(report), data);
@@ -189,11 +195,25 @@ public class RevenueExportService {
     }
 
     private String csvCell(String value) {
-        String v = value == null ? "" : value;
+        String v = neutraliseFormula(value == null ? "" : value);
         if (v.contains(",") || v.contains("\"") || v.contains("\n") || v.contains("\r")) {
             return "\"" + v.replace("\"", "\"\"") + "\"";
         }
         return v;
+    }
+
+    /**
+     * Stops a spreadsheet running a cell as a formula. A supplier's business name goes into this
+     * file as they typed it, and "=HYPERLINK(...)" there runs when an admin opens the export. The
+     * leading quote is how Excel and Sheets mark a cell as text. Real numbers are left alone, or a
+     * negative net revenue would stop being a number. The XLSX writer needs none of this: it stores
+     * text cells as text.
+     */
+    private static String neutraliseFormula(String value) {
+        if (value.isEmpty() || PLAIN_NUMBER.matcher(value).matches()) {
+            return value;
+        }
+        return FORMULA_TRIGGERS.indexOf(value.charAt(0)) >= 0 ? "'" + value : value;
     }
 
     private byte[] toXlsx(Tabular data, String sheetName) {
@@ -230,7 +250,7 @@ public class RevenueExportService {
         }
     }
 
-    /** Formal, branded PDF: Buyology logo header, title, period/range summary, then the table. */
+    /** Formal, branded PDF: Dithari logo header, title, period/range summary, then the table. */
     private byte[] toPdf(Tabular data, String title, PdfMeta meta) {
         Document doc = new Document(PageSize.A4, 40, 40, 48, 48);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -299,7 +319,7 @@ public class RevenueExportService {
             doc.add(table);
 
             var footFont = FontFactory.getFont(FontFactory.HELVETICA_OBLIQUE, 8, new Color(0x99, 0x99, 0x99));
-            Paragraph footer = new Paragraph("\nBuyology — Confidential revenue report", footFont);
+            Paragraph footer = new Paragraph("\nDithari — Confidential revenue report", footFont);
             doc.add(footer);
 
             doc.close();

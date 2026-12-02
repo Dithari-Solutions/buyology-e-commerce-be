@@ -34,6 +34,17 @@ Product creation requires an **ADMIN** account. Sign in to obtain an access toke
 
 **`POST /auth/admin/signin`** — `Content-Type: application/json`
 
+Headers the sign-in request must carry:
+
+| Header | Value | Why |
+|---|---|---|
+| `X-Client-Type` | `dashboard` | Admin accounts may only hold dashboard sessions; without it the sign-in answers 403. Send no `Origin` header (n8n sends none by default). |
+| `X-MFA-Exempt-Key` | the `MFA_EXEMPT_KEY` secret | Only once two-factor sign-in is on (`MFA_ENABLED=true`). The n8n account's email must also be in `MFA_EXEMPT_EMAILS`, and it must not hold SUPERADMIN. Without the header the answer is a two-factor challenge (`data.mfaRequired` or `data.mfaSetupRequired` with an `mfaToken`) and no `accessToken`. |
+
+Store the key in an n8n credential (for example a Header Auth credential), not in the workflow JSON,
+and send it on the sign-in request only. Every exempt sign-in is recorded in the audit log as
+`MFA_EXEMPT_SIGNIN`.
+
 Request body:
 ```json
 { "email": "admin@example.com", "password": "yourPassword" }
@@ -42,14 +53,14 @@ Request body:
 Response:
 ```json
 {
-  "success": true,
-  "message": "…",
-  "data": { "accessToken": "eyJhbGci…", "expiresIn": 900 }
+  "statusCode": 200,
+  "message": "Signin successful",
+  "data": { "accessToken": "eyJhbGci…", "expiresIn": 3600 }
 }
 ```
 
 - Use `data.accessToken` as `Authorization: Bearer <accessToken>` on every protected call.
-- **Access token lifetime is ~15 minutes** (`expiresIn` is in seconds). For long-running
+- **Access token lifetime is `expiresIn` seconds** (60 minutes by default). For long-running
   or scheduled n8n workflows, sign in at the start of each run (cheapest), or refresh.
 - The refresh token is set as an HttpOnly cookie (`Path=/auth/refresh`, 7 days) — not
   usable directly in most n8n HTTP flows, so re-signing in per run is the simplest path.

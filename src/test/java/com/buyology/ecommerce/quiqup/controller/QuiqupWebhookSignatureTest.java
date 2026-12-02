@@ -196,8 +196,8 @@ class QuiqupWebhookSignatureTest {
         QuiqupWebhookController controller =
                 new QuiqupWebhookController(props, repository, new ObjectMapper(), inertDispatch());
 
-        var response = controller.receive(
-                delivery(body, TIMESTAMP, quiqupSignature(SECRET, TIMESTAMP, body)));
+        String now = String.valueOf(java.time.Instant.now().getEpochSecond());
+        var response = controller.receive(delivery(body, now, quiqupSignature(SECRET, now, body)));
 
         assertEquals(200, response.getStatusCode().value());
         verify(repository).save(org.mockito.ArgumentMatchers.any());
@@ -224,6 +224,6 @@ class QuiqupWebhookSignatureTest {
      */
     private static com.buyology.ecommerce.quiqup.service.QuiqupDeliveryStatusService inertDispatch() {
         return new com.buyology.ecommerce.quiqup.service.QuiqupDeliveryStatusService(
-                new QuiqupProperties(), null, null);
+                new QuiqupProperties(), null, null, null);
     }
 }

@@ -21,7 +21,7 @@
     {
       "name": "courier.service.jwt.private-key",
       "type": "java.lang.String",
-      "description": "PKCS8 PEM content of the RSA private key used to sign RS256 service-to-service JWTs sent to the courier service. Set via COURIER_SERVICE_PRIVATE_KEY env var / GitHub secret."
+      "description": "PKCS8 PEM content of the RSA private key used to sign RS256 service-to-service JWTs sent to the courier service. Set via the COURIER_SERVICE_PRIVATE_KEY env var (in production, the servers' settings file)."
     },
     {
       "name": "courier.service.jwt.issuer",

@@ -88,9 +88,9 @@ public class AssistantConversationStore {
      * Caps how many conversations one browser may open per day.
      *
      * <p>The rate limiter caps requests per minute per IP, which stops a burst but not a browser
-     * chatting steadily all afternoon — and every message is a paid model call. This is the limit
-     * that bounds the daily spend. Withholding a visitor id buys no exemption worth having: the
-     * per-IP limiter and the per-conversation ceiling both still apply.
+     * chatting steadily all afternoon — and every message is a paid model call. This is fairness,
+     * not a spending limit: the visitor id is whatever the client sends, so a script can change it
+     * on every request or leave it out. {@link AssistantDailyBudget} is what bounds the bill.
      */
     private void enforceVisitorDailyCap(String visitorId) {
         if (visitorId == null || visitorId.isBlank() || maxConversationsPerVisitorPerDay <= 0) {

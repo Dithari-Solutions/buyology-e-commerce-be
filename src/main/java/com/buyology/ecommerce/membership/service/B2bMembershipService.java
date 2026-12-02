@@ -95,13 +95,12 @@ public class B2bMembershipService {
         String email = req.getContactEmail() == null ? null : req.getContactEmail().trim().toLowerCase();
         String mobile = req.getContactMobile() == null ? null : req.getContactMobile().trim();
 
-        // The trade-license document is mandatory. validateDocument() allowlists
-        // PDF/JPG/PNG/WebP, caps size at 10 MB, scans for embedded scripts, and
-        // verifies magic bytes so a renamed script/executable cannot pass as a doc.
+        // The trade-license document is mandatory. It is checked further down, once the
+        // caller has proved who they are: this endpoint needs no login, and reading an
+        // upload is the most expensive thing it does.
         if (tradeLicense == null || tradeLicense.isEmpty()) {
             throw new IllegalArgumentException("A trade license document is required");
         }
-        FileValidationUtils.validateDocument(tradeLicense);
 
         // The applicant chose a password during sign-up. Enforce the policy here and
         // confirm it matches before we do any work; the hash is what the account is
@@ -115,6 +114,11 @@ public class B2bMembershipService {
         // verified via /api/verify/* before the membership application can be submitted.
         verificationService.requireVerified(Channel.EMAIL, email, "email address");
         verificationService.requireVerified(Channel.PHONE, mobile, "phone number");
+
+        // validateDocument() allowlists PDF/JPG/PNG/WebP, caps size at 10 MB, scans for
+        // embedded scripts, and verifies magic bytes so a renamed script/executable cannot
+        // pass as a doc.
+        FileValidationUtils.validateDocument(tradeLicense);
 
         // This is a public (no-login) sign-up. If an account already exists for this
         // email, the applicant must sign in and apply from their account instead —
@@ -276,6 +280,13 @@ public class B2bMembershipService {
 
         switch (action) {
             case "APPROVE" -> {
+                // Only an open application can be approved. A second approval re-ran the activation,
+                // which is what granted another welcome credit.
+                if (app.getStatus() != B2bMembershipApplication.ApplicationStatus.PENDING
+                        && app.getStatus() != B2bMembershipApplication.ApplicationStatus.UNDER_REVIEW) {
+                    throw new IllegalStateException("Only a pending or under-review application can be approved (it is "
+                            + app.getStatus() + ")");
+                }
                 app.setStatus(B2bMembershipApplication.ApplicationStatus.APPROVED);
                 app.setApprovedBy(req.getPerformedBy());
                 app.setApprovedAt(now);

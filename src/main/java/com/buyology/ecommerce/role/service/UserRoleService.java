@@ -1,5 +1,8 @@
 package com.buyology.ecommerce.role.service;
 
+import com.buyology.ecommerce.common.audit.AuditActions;
+import com.buyology.ecommerce.common.audit.AuditDetails;
+import com.buyology.ecommerce.common.audit.AuditService;
 import com.buyology.ecommerce.common.response.ApiResponse;
 import com.buyology.ecommerce.common.utils.SecurityUtils;
 import com.buyology.ecommerce.role.domain.Role;
@@ -25,14 +28,17 @@ public class UserRoleService {
     private final UserRoleRepository userRoleRepository;
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
+    private final AuditService auditService;
 
     public UserRoleService(
             UserRoleRepository userRoleRepository,
             UserRepository userRepository,
-            RoleRepository roleRepository) {
+            RoleRepository roleRepository,
+            AuditService auditService) {
         this.userRoleRepository = userRoleRepository;
         this.userRepository = userRepository;
         this.roleRepository = roleRepository;
+        this.auditService = auditService;
     }
 
     public ResponseEntity<ApiResponse<List<UserRoleResponse>>> getUserRoles(UUID userId) {
@@ -83,6 +89,8 @@ public class UserRoleService {
         }
 
         UserRole saved = userRoleRepository.save(userRole);
+        auditService.logSuccess(AuditActions.ADMIN_ROLE_ASSIGN, AuditActions.USERS, user.getId().toString(),
+                AuditDetails.of(AuditDetails.ROLE, role.getName()));
         return ApiResponse.created(UserRoleResponse.from(saved), "Role assigned to user successfully");
     }
 
@@ -115,6 +123,8 @@ public class UserRoleService {
         }
 
         userRoleRepository.deleteByIdUserIdAndIdRoleId(userId, roleId);
+        auditService.logSuccess(AuditActions.ADMIN_ROLE_REMOVE, AuditActions.USERS, userId.toString(),
+                AuditDetails.of(AuditDetails.ROLE, role != null ? role.getName() : roleId.toString()));
         return ApiResponse.success(null, "Role removed from user successfully");
     }
 }

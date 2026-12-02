@@ -1,6 +1,7 @@
 package com.buyology.ecommerce.supplier.dto;
 
 import jakarta.validation.constraints.Email;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 
 /**
@@ -10,6 +11,7 @@ import jakarta.validation.constraints.Size;
 public class SupplierUpdateRequest {
 
     @Size(max = 255)
+    @Pattern(regexp = SupplierStep1Request.NOT_A_FORMULA, message = SupplierStep1Request.NOT_A_FORMULA_MESSAGE)
     private String businessName;
 
     @Email

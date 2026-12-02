@@ -598,6 +598,7 @@ is a servlet filter that writes its response before controller advice ever runs.
 | Chat requests | **12 / minute** | Per IP, on `/chat` only. `/status` sits in the normal public tier, so page loads don't spend chat budget. |
 | Messages per conversation | **40** | Then call `reset()` to start a new one. |
 | New conversations | **20 / day** | Per `visitorId`. Omitting it skips this cap but not the per-IP one. |
+| All messages | **5000 / day** | Platform-wide. Past it `/chat` answers `200` with a friendly `reply` and `escalate: true`, so there is nothing to handle. |
 | Message length | **1000 chars** | Enforce client-side with a counter. |
 
 > **`Retry-After` is invisible to JavaScript.** CORS exposes only `Authorization` and

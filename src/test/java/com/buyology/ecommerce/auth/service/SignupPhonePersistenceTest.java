@@ -36,6 +36,7 @@ class SignupPhonePersistenceTest {
         doReturn(ApiResponse.success("signed in", "Account created")).when(service).buildSigninResponse(any(), any());
         when(dependency(OtpProperties.class).getExpiryMinutes()).thenReturn(10);
         when(dependency(OtpProperties.class).getResendCooldownSeconds()).thenReturn(60);
+        when(dependency(EmailOtpRepository.class).claimAttempt(any(),anyInt())).thenReturn(1);
         when(dependency(EmailOtpRepository.class).save(any())).thenAnswer(inv -> {
             held = inv.getArgument(0);
             ReflectionTestUtils.setField(held,"createdAt",Instant.now().minusSeconds(120));

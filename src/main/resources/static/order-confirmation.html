@@ -5,26 +5,24 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Order confirmed</title>
 </head>
-<body style="margin:0;padding:0;background-color:#f5f4fb;font-family:Arial,Helvetica,sans-serif;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f5f4fb;">
+<body style="margin:0;padding:0;background-color:#fbf1dd;font-family:Arial,Helvetica,sans-serif;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#fbf1dd;">
 <tr>
 <td align="center" style="padding:24px 12px;">
-<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background-color:#ffffff;border-radius:18px;overflow:hidden;box-shadow:0 6px 24px rgba(64,47,117,0.08);">
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background-color:#ffffff;border-radius:18px;overflow:hidden;box-shadow:0 6px 24px rgba(8,71,52,0.08);">
 
 <!-- Header -->
 <tr>
-<td align="center" style="background-color:#402F75;padding:30px 32px 26px;">
-<span style="color:#FBBB14;font-size:24px;font-weight:bold;letter-spacing:1px;">BUYOLOGY</span>
-<div style="line-height:0;margin-top:8px;">
-<img src="https://buyology.online/email/wave.png" alt="" width="160" height="12" style="display:inline-block;border:0;" />
-</div>
+<td align="center" style="background-color:#f7e7c7;padding:26px 32px 22px;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" style="margin:0 auto;"><tr><td style="padding:0 10px 0 0;vertical-align:middle;"><img src="https://web.dithari.com/images/6837960fb1b251855c2e3f7d_dithari-20logo-20256x256.png" width="36" height="36" alt="" style="display:block;width:36px;height:36px;border:0;border-radius:9px;" /></td><td style="vertical-align:middle;font-family:Arial,Helvetica,sans-serif;font-size:26px;line-height:1;font-weight:700;letter-spacing:0.3px;color:#084734;">Dithari</td></tr></table>
+
 </td>
 </tr>
 
 <!-- Confirmation hero -->
 <tr>
 <td style="padding:32px 32px 8px;">
-<h1 style="margin:0 0 6px;color:#402F75;font-size:23px;">Thank you, {{RECIPIENT_NAME}}!</h1>
+<h1 style="margin:0 0 6px;color:#084734;font-size:23px;">Thank you, {{RECIPIENT_NAME}}!</h1>
 <p style="margin:0;color:#444;font-size:15px;line-height:1.6;">
 {{PAYMENT_LINE}}
 We'll email you as it moves through packaging and delivery.
@@ -39,11 +37,11 @@ We'll email you as it moves through packaging and delivery.
 <td style="padding:20px 32px 0;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
 <tr>
-<td style="padding:0 0 10px;color:#402F75;font-size:14px;font-weight:bold;text-transform:uppercase;letter-spacing:.5px;">Tax invoice</td>
+<td style="padding:0 0 10px;color:#084734;font-size:14px;font-weight:bold;text-transform:uppercase;letter-spacing:.5px;">Tax invoice</td>
 <td align="right" style="padding:0 0 10px;color:#888;font-size:12px;">{{ORDER_NUMBER}} &middot; {{ORDER_DATE}}</td>
 </tr>
 {{ITEMS_ROWS}}
-<tr><td colspan="2" style="border-top:1px solid #ececf5;padding-top:12px;"></td></tr>
+<tr><td colspan="2" style="border-top:1px solid #f1e4c4;padding-top:12px;"></td></tr>
 <tr>
 <td style="padding:4px 0;color:#666;font-size:14px;">Subtotal</td>
 <td align="right" style="padding:4px 0;color:#333;font-size:14px;">{{SUBTOTAL}}</td>
@@ -54,8 +52,8 @@ We'll email you as it moves through packaging and delivery.
 <td align="right" style="padding:4px 0;color:#333;font-size:14px;">{{SHIPPING}}</td>
 </tr>
 <tr>
-<td style="border-top:1px solid #ececf5;padding:12px 0 0;color:#402F75;font-size:16px;font-weight:bold;">Total</td>
-<td align="right" style="border-top:1px solid #ececf5;padding:12px 0 0;color:#402F75;font-size:18px;font-weight:bold;">{{TOTAL}}</td>
+<td style="border-top:1px solid #f1e4c4;padding:12px 0 0;color:#084734;font-size:16px;font-weight:bold;">Total</td>
+<td align="right" style="border-top:1px solid #f1e4c4;padding:12px 0 0;color:#084734;font-size:18px;font-weight:bold;">{{TOTAL}}</td>
 </tr>
 <tr>
 <td colspan="2" style="padding:8px 0 0;color:#999;font-size:11px;">Prices include VAT where applicable. This email serves as your tax invoice.</td>
@@ -67,9 +65,9 @@ We'll email you as it moves through packaging and delivery.
 <!-- Delivery details -->
 <tr>
 <td style="padding:22px 32px 0;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f7f6fc;border-radius:12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#fdf8ee;border-radius:12px;">
 <tr><td style="padding:16px 18px;">
-<p style="margin:0 0 4px;color:#402F75;font-size:13px;font-weight:bold;text-transform:uppercase;letter-spacing:.5px;">Delivering to</p>
+<p style="margin:0 0 4px;color:#084734;font-size:13px;font-weight:bold;text-transform:uppercase;letter-spacing:.5px;">Delivering to</p>
 <p style="margin:0;color:#444;font-size:14px;line-height:1.5;">{{DELIVERY_ADDRESS}}</p>
 <p style="margin:8px 0 0;color:#666;font-size:13px;">Estimated delivery: <strong>{{ESTIMATED_DELIVERY}}</strong></p>
 </td></tr>
@@ -80,10 +78,10 @@ We'll email you as it moves through packaging and delivery.
 <!-- Climate impact -->
 <tr>
 <td style="padding:22px 32px 0;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#eef7ee;border:1px solid #cfe8d0;border-radius:12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#eef4f1;border:1px solid #cfe8d0;border-radius:12px;">
 <tr>
 <td width="84" valign="top" style="padding:18px 0 18px 18px;">
-<img src="https://buyology.online/email/tree.png" alt="" width="64" height="64" style="display:block;border:0;width:64px;height:64px;" />
+<img src="{{WEB_BASE_URL}}/email/tree.png" alt="" width="64" height="64" style="display:block;border:0;width:64px;height:64px;" />
 </td>
 <td valign="middle" style="padding:18px 20px;">
 <p style="margin:0 0 6px;color:#2f7a3a;font-size:15px;font-weight:bold;">Your climate impact</p>
@@ -105,16 +103,16 @@ keeping good electronics in use and out of landfill.
 <table role="presentation" cellpadding="0" cellspacing="0" width="100%">
 <tr>
 <td width="25%" align="center" style="padding:4px;">
-<img src="https://buyology.online/sdg/goal-09.png" alt="SDG 9: Industry, Innovation and Infrastructure" width="74" height="74" style="display:block;margin:0 auto;border:0;border-radius:6px;width:74px;height:74px;" />
+<img src="{{WEB_BASE_URL}}/sdg/goal-09.png" alt="SDG 9: Industry, Innovation and Infrastructure" width="74" height="74" style="display:block;margin:0 auto;border:0;border-radius:6px;width:74px;height:74px;" />
 </td>
 <td width="25%" align="center" style="padding:4px;">
-<img src="https://buyology.online/sdg/goal-11.png" alt="SDG 11: Sustainable Cities and Communities" width="74" height="74" style="display:block;margin:0 auto;border:0;border-radius:6px;width:74px;height:74px;" />
+<img src="{{WEB_BASE_URL}}/sdg/goal-11.png" alt="SDG 11: Sustainable Cities and Communities" width="74" height="74" style="display:block;margin:0 auto;border:0;border-radius:6px;width:74px;height:74px;" />
 </td>
 <td width="25%" align="center" style="padding:4px;">
-<img src="https://buyology.online/sdg/goal-12.png" alt="SDG 12: Responsible Consumption and Production" width="74" height="74" style="display:block;margin:0 auto;border:0;border-radius:6px;width:74px;height:74px;" />
+<img src="{{WEB_BASE_URL}}/sdg/goal-12.png" alt="SDG 12: Responsible Consumption and Production" width="74" height="74" style="display:block;margin:0 auto;border:0;border-radius:6px;width:74px;height:74px;" />
 </td>
 <td width="25%" align="center" style="padding:4px;">
-<img src="https://buyology.online/sdg/goal-13.png" alt="SDG 13: Climate Action" width="74" height="74" style="display:block;margin:0 auto;border:0;border-radius:6px;width:74px;height:74px;" />
+<img src="{{WEB_BASE_URL}}/sdg/goal-13.png" alt="SDG 13: Climate Action" width="74" height="74" style="display:block;margin:0 auto;border:0;border-radius:6px;width:74px;height:74px;" />
 </td>
 </tr>
 </table>
@@ -124,7 +122,7 @@ keeping good electronics in use and out of landfill.
 <!-- CTA -->
 <tr>
 <td align="center" style="padding:28px 32px 8px;">
-<a href="{{ORDER_URL}}" style="display:inline-block;background-color:#FBBB14;color:#402F75;text-decoration:none;font-size:15px;font-weight:bold;padding:14px 34px;border-radius:30px;">Track your order</a>
+<a href="{{ORDER_URL}}" style="display:inline-block;background-color:#084734;color:#ffffff;text-decoration:none;font-size:15px;font-weight:bold;padding:14px 34px;border-radius:30px;">Track your order</a>
 </td>
 </tr>
 
@@ -132,8 +130,8 @@ keeping good electronics in use and out of landfill.
 <tr>
 <td style="padding:18px 32px 30px;">
 <p style="margin:0;color:#999;font-size:12px;line-height:1.6;text-align:center;">
-Buyology FZ Trading LLC &middot; United Arab Emirates<br />
-Need help? <a href="mailto:support@buyology.com" style="color:#402F75;">support@buyology.com</a>
+{{LEGAL_NAME}} &middot; {{LEGAL_ADDRESS}}<br />
+Need help? <a href="mailto:support@dithari.com" style="color:#084734;">support@dithari.com</a>
 </p>
 </td>
 </tr>

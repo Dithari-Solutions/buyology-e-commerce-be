@@ -11,7 +11,7 @@ import org.springframework.stereotype.Component;
 /**
  * The bridge that lets permission-based guards be introduced without locking anyone out.
  *
- * <p>Every admin account is {@code user_type = ADMIN}, which the JWT filter turns into
+ * <p>Every staff account is {@code user_type = ADMIN}, which the JWT filter turns into
  * {@code ROLE_ADMIN}. Until now the admin endpoints were guarded by {@code hasRole('ADMIN')} alone, so
  * that single fact granted the whole dashboard and a narrower role could never take anything away.
  *
@@ -20,7 +20,7 @@ import org.springframework.stereotype.Component;
  * <pre>hasRole('SUPERADMIN') or hasAuthority('&lt;code&gt;') or &#64;rbacPolicy.legacyAdmin()</pre>
  *
  * <p>With {@code rbac.strict-permissions=false} (the default) the last clause keeps every existing admin
- * working exactly as before. Accounts holding a custom role are always permission-based:
+ * working exactly as before. Accounts holding a custom role, and suppliers, are always permission-based:
  * {@code JwtAuthenticationFilter} does not grant them the blanket {@code ROLE_ADMIN} authority.
  * Once system roles are configured and every legacy admin has been granted a role that covers their job, setting
  * {@code RBAC_STRICT_PERMISSIONS=true} drops the fallback and the permission matrix starts genuinely

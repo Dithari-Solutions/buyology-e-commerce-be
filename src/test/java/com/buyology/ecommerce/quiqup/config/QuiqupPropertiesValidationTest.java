@@ -47,6 +47,39 @@ class QuiqupPropertiesValidationTest {
         assertDoesNotThrow(() -> props(true, false, "").validate());
     }
 
+    private static QuiqupProperties dispatching(String secret) {
+        QuiqupProperties p = props(true, false, secret);
+        p.getDispatch().setEnabled(true);
+        p.setBaseUrl("https://api-ae.quiqup.com");
+        p.setAllowProductionWrites(true);
+        return p;
+    }
+
+    @Test
+    void refusesToStartWithDispatchOnAndNoSecret() {
+        // With dispatch on a verified delivery moves real orders, and nothing can verify without the
+        // secret: every courier update would be refused from the first one.
+        IllegalStateException blank = assertThrows(IllegalStateException.class,
+                () -> dispatching("").validate());
+        assertTrue(blank.getMessage().contains("QUIQUP_WEBHOOK_SECRET"), blank.getMessage());
+
+        assertThrows(IllegalStateException.class, () -> dispatching(null).validate());
+        assertThrows(IllegalStateException.class, () -> dispatching("   ").validate());
+    }
+
+    @Test
+    void startsWithDispatchOnAndASecret() {
+        assertDoesNotThrow(() -> dispatching("a-real-webhook-secret").validate());
+    }
+
+    @Test
+    void dispatchSwitchedOnWithTheModuleOffStaysInert() {
+        QuiqupProperties p = props(false, false, "");
+        p.getDispatch().setEnabled(true);
+
+        assertDoesNotThrow(p::validate);
+    }
+
     @Test
     void aDeploymentWithQuiqupOffIsUnaffected() {
         // Most deployments never set a Quiqup variable; they must not be made to fail boot by a

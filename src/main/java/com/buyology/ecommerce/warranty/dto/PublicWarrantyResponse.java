@@ -17,7 +17,7 @@ public record PublicWarrantyResponse(
         int durationMonths,
         @Schema(description = "ISO date, first day of cover", example = "2026-06-24") String startDate,
         @Schema(description = "ISO date, last day of cover", example = "2027-06-24") String endDate,
-        @Schema(example = "Buyology") String soldBy,
+        @Schema(example = "Dithari") String soldBy,
         @Schema(description = "What the warranty covers; absent until configured") String coverage,
         Product product) {
 

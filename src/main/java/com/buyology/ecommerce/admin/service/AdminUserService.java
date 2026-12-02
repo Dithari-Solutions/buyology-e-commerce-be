@@ -14,6 +14,9 @@ import com.buyology.ecommerce.auth.domain.AuthCredentials;
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
 import com.buyology.ecommerce.auth.repository.RefreshTokenRepository;
 import com.buyology.ecommerce.role.repository.UserPermissionRepository;
+import com.buyology.ecommerce.common.audit.AuditActions;
+import com.buyology.ecommerce.common.audit.AuditDetails;
+import com.buyology.ecommerce.common.audit.AuditService;
 import com.buyology.ecommerce.common.utils.PasswordPolicy;
 import com.buyology.ecommerce.common.utils.PasswordUtils;
 import com.buyology.ecommerce.common.utils.SecurityUtils;
@@ -88,6 +91,7 @@ public class AdminUserService {
     private final UserRoleRepository userRoleRepository;
     private final UserPermissionRepository userPermissionRepository;
     private final RefreshTokenRepository refreshTokenRepository;
+    private final AuditService auditService;
 
     public AdminUserService(com.buyology.ecommerce.payment.repository.PaymentTransactionRepository paymentTransactionRepository,
                             UserRepository userRepository,
@@ -102,7 +106,8 @@ public class AdminUserService {
                             RoleRepository roleRepository,
                             UserRoleRepository userRoleRepository,
                             UserPermissionRepository userPermissionRepository,
-                            RefreshTokenRepository refreshTokenRepository) {
+                            RefreshTokenRepository refreshTokenRepository,
+                            AuditService auditService) {
         this.paymentTransactionRepository = paymentTransactionRepository;
         this.userRepository = userRepository;
         this.profilesRepository = profilesRepository;
@@ -117,6 +122,7 @@ public class AdminUserService {
         this.userRoleRepository = userRoleRepository;
         this.userPermissionRepository = userPermissionRepository;
         this.refreshTokenRepository = refreshTokenRepository;
+        this.auditService = auditService;
     }
 
     // ─── Create an admin user with roles (SUPERADMIN only) ────────────────────
@@ -183,6 +189,9 @@ public class AdminUserService {
                 userRoleRepository.save(ur);
             }
         }
+        // One event for the new account, carrying every role it starts with.
+        auditService.logSuccess(AuditActions.ADMIN_CREATE, AuditActions.USERS, user.getId().toString(),
+                AuditDetails.of(AuditDetails.ROLE, AuditDetails.names(roles.stream().map(Role::getName).toList())));
 
         AdminUserDetailResponse detail = new AdminUserDetailResponse();
         detail.setUserId(user.getId());
@@ -230,10 +239,12 @@ public class AdminUserService {
             return ApiResponse.failure(HttpStatus.BAD_REQUEST, "At least one role is required");
         }
 
+        Users.UserType previousType = user.getUserType();
         user.setUserType(Users.UserType.ADMIN);
         userRepository.save(user);
 
         Users assignedBy = currentActor();
+        List<String> granted = new ArrayList<>();
         for (Role role : roles) {
             if (!userRoleRepository.existsByIdUserIdAndIdRoleId(user.getId(), role.getId())) {
                 UserRole ur = new UserRole();
@@ -242,6 +253,19 @@ public class AdminUserService {
                 ur.setRole(role);
                 ur.setAssignedBy(assignedBy);
                 userRoleRepository.save(ur);
+                granted.add(role.getName());
+            }
+        }
+        if (previousType != Users.UserType.ADMIN) {
+            auditService.logSuccess(AuditActions.ADMIN_CREATE, AuditActions.USERS, user.getId().toString(),
+                    AuditDetails.of(AuditDetails.ROLE, AuditDetails.names(roles.stream().map(Role::getName).toList()),
+                            AuditDetails.FROM, previousType == null ? null : previousType.name(),
+                            AuditDetails.TO, Users.UserType.ADMIN.name()));
+        } else {
+            // Already a dashboard account, so this was only a grant of roles.
+            for (String role : granted) {
+                auditService.logSuccess(AuditActions.ADMIN_ROLE_ASSIGN, AuditActions.USERS, user.getId().toString(),
+                        AuditDetails.of(AuditDetails.ROLE, role));
             }
         }
 
@@ -334,8 +358,10 @@ public class AdminUserService {
         for (AuthCredentials c : credentials) {
             c.setPasswordHash(hash);
             c.setIsActive(true);
+            c.setTokenVersion(c.getTokenVersion() + 1);
             authCredentialRepository.save(c);
-            revoked += refreshTokenRepository.revokeAllActiveByAuthCredential(c, now);
+            revoked += refreshTokenRepository.revokeSessions(
+                    c, com.buyology.ecommerce.auth.domain.RefreshToken.RevokeReason.ADMIN_ACTION, now);
         }
 
         log.info("Password reset for admin {} by {} ({} session(s) revoked)",
@@ -369,8 +395,8 @@ public class AdminUserService {
         }
 
         boolean keepsSuperadmin = roles.values().stream().anyMatch(r -> SUPERADMIN.equalsIgnoreCase(r.getName()));
-        boolean hadSuperadmin = userRoleRepository.findRoleNamesByUserId(userId).stream()
-                .anyMatch(SUPERADMIN::equalsIgnoreCase);
+        List<String> before = userRoleRepository.findRoleNamesByUserId(userId);
+        boolean hadSuperadmin = before.stream().anyMatch(SUPERADMIN::equalsIgnoreCase);
         if (hadSuperadmin && !keepsSuperadmin) {
             if (userId.equals(SecurityUtils.currentUserIdOrNull())) {
                 return ApiResponse.failure(HttpStatus.CONFLICT,
@@ -402,6 +428,21 @@ public class AdminUserService {
         }
 
         List<String> names = roles.values().stream().map(Role::getName).sorted().toList();
+        // One event per role that actually changed hands, each with the whole set before and after.
+        String from = AuditDetails.names(before);
+        String to = AuditDetails.names(names);
+        for (String role : names) {
+            if (!before.contains(role)) {
+                auditService.logSuccess(AuditActions.ADMIN_ROLE_ASSIGN, AuditActions.USERS, userId.toString(),
+                        AuditDetails.of(AuditDetails.ROLE, role, AuditDetails.FROM, from, AuditDetails.TO, to));
+            }
+        }
+        for (String role : before.stream().distinct().sorted().toList()) {
+            if (!names.contains(role)) {
+                auditService.logSuccess(AuditActions.ADMIN_ROLE_REMOVE, AuditActions.USERS, userId.toString(),
+                        AuditDetails.of(AuditDetails.ROLE, role, AuditDetails.FROM, from, AuditDetails.TO, to));
+            }
+        }
         log.info("Admin {} roles set to {} by {}", userId, names, actorIdForLog());
         return ApiResponse.success(names, "Roles updated");
     }
@@ -430,8 +471,8 @@ public class AdminUserService {
         if (isRetired(user)) {
             return ApiResponse.failure(HttpStatus.CONFLICT, "This account has already been deleted.");
         }
-        boolean isSuperadmin = userRoleRepository.findRoleNamesByUserId(userId).stream()
-                .anyMatch(SUPERADMIN::equalsIgnoreCase);
+        List<String> heldRoles = userRoleRepository.findRoleNamesByUserId(userId);
+        boolean isSuperadmin = heldRoles.stream().anyMatch(SUPERADMIN::equalsIgnoreCase);
         if (isSuperadmin && countOtherSuperadmins(userId) == 0) {
             return ApiResponse.failure(HttpStatus.CONFLICT,
                     "This is the only Super Admin. Promote someone else before deleting this account.");
@@ -440,7 +481,8 @@ public class AdminUserService {
         Instant now = Instant.now();
         int revoked = 0;
         for (AuthCredentials c : authCredentialRepository.findByUserId(userId)) {
-            revoked += refreshTokenRepository.revokeAllActiveByAuthCredential(c, now);
+            revoked += refreshTokenRepository.revokeSessions(
+                    c, com.buyology.ecommerce.auth.domain.RefreshToken.RevokeReason.ADMIN_ACTION, now);
             c.setIsActive(false);
             c.setEmail("deleted+" + userId + "@deleted.buyology.local");
             authCredentialRepository.save(c);
@@ -459,6 +501,9 @@ public class AdminUserService {
         user.setDeletedAt(now);
         userRepository.save(user);
 
+        // The roles it held, since the rows that recorded them are gone now.
+        auditService.logSuccess(AuditActions.ADMIN_DELETE, AuditActions.USERS, userId.toString(),
+                AuditDetails.of(AuditDetails.ROLE, AuditDetails.names(heldRoles)));
         log.info("Admin {} deleted by {} ({} session(s) revoked)", userId, actorIdForLog(), revoked);
         return ApiResponse.success("deleted", "Admin deleted and signed out everywhere.");
     }

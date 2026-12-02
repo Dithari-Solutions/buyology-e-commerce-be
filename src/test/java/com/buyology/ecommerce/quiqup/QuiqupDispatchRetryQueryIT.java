@@ -67,6 +67,24 @@ class QuiqupDispatchRetryQueryIT {
         return o.getId();
     }
 
+    @Test
+    void aPartnerReferenceRangeFindsItsOrderOnThePrimaryKeyAndSkipsTheTrash() {
+        UUID id = order(o -> { });
+        String prefix = id.toString().substring(0, 8);
+
+        List<Order> found = orderRepository.findByIdBetween(
+                UUID.fromString(prefix + "-0000-0000-0000-000000000000"),
+                UUID.fromString(prefix + "-ffff-ffff-ffff-ffffffffffff"));
+
+        assertEquals(List.of(id), found.stream().map(Order::getId).toList());
+
+        orderRepository.softDelete(id, UUID.randomUUID(), Instant.now());
+        em.clear();
+        assertTrue(orderRepository.findByIdBetween(
+                UUID.fromString(prefix + "-0000-0000-0000-000000000000"),
+                UUID.fromString(prefix + "-ffff-ffff-ffff-ffffffffffff")).isEmpty());
+    }
+
     private List<UUID> worklist() {
         Instant now = Instant.now();
         return orderRepository.findUndispatchedQuiqupOrders(

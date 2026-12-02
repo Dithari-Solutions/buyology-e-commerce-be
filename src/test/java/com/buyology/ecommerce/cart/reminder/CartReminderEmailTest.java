@@ -34,9 +34,12 @@ class CartReminderEmailTest {
         java.util.Set<String> found = new java.util.TreeSet<>();
         while (m.find()) found.add(m.group());
 
+        // LEGAL_NAME and LEGAL_ADDRESS (the footer's company line) are filled for every template by
+        // EmailService.loadTemplate, as WEB_BASE_URL is; EmailFooterLegalNameTest checks that.
         assertEquals(
                 java.util.Set.of("{{CART_TOTAL}}", "{{CART_URL}}", "{{FIRST_NAME}}",
-                        "{{ITEM_COUNT}}", "{{ITEM_ROWS}}", "{{UNSUBSCRIBE_URL}}"),
+                        "{{ITEM_COUNT}}", "{{ITEM_ROWS}}", "{{UNSUBSCRIBE_URL}}",
+                        "{{LEGAL_NAME}}", "{{LEGAL_ADDRESS}}"),
                 found,
                 "a token the sender does not fill in reaches the customer as literal {{BRACES}}");
     }
@@ -50,7 +53,8 @@ class CartReminderEmailTest {
         assertFalse(html.contains("/email/"), "broken asset path");
         assertFalse(html.contains("/sdg/"), "broken asset path");
         assertFalse(html.contains("buyology.online/logo.png"), "broken asset path");
-        assertTrue(html.contains("buyology-online-logo-dark-mode.png"), "the logo that does resolve");
+        assertTrue(html.contains(com.buyology.ecommerce.common.service.EmailService.BRAND_ICON_URL),
+                "the Dithari icon, which resolves (web.dithari.com)");
     }
 
     @Test
@@ -58,8 +62,9 @@ class CartReminderEmailTest {
         String html = template();
         assertTrue(html.contains("{{UNSUBSCRIBE_URL}}"), "marketing mail needs an opt-out");
         assertTrue(html.toLowerCase().contains("unsubscribe"));
-        assertTrue(html.contains("support@buyology.online"),
-                "the .com address in the order confirmation is a domain we do not own");
+        assertTrue(html.contains("support@dithari.com"),
+                "Dithari's support address, as on the Dithari store");
+        assertFalse(html.contains("support@buyology.com"), "a domain we do not own");
     }
 
     @Test

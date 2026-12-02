@@ -49,7 +49,10 @@ public class WarrantyCardService {
     private static final Logger log = LoggerFactory.getLogger(WarrantyCardService.class);
 
     static final String NOT_FOUND = "No warranty card matches this serial number";
-    static final String SOLD_BY = "Buyology";
+    /** "Sold by" on every card issued from now on. Stored on the card, so cards already issued keep theirs. */
+    static final String SOLD_BY = "Dithari";
+    /** What a card that predates the stored value was issued with. */
+    static final String LEGACY_SOLD_BY = "Buyology";
     private static final int MAX_VOID_REASON = 255;
     private static final int SERIAL_ATTEMPTS = 5;
     private static final TypeReference<List<WarrantySpecLine>> SPEC_LINES = new TypeReference<>() { };
@@ -132,6 +135,7 @@ public class WarrantyCardService {
                 // Last covered day: a 12-month card from 24 Jun 2026 covers through 24 Jun 2027.
                 card.setEndsOn(startsOn.plusMonths(months));
                 card.setStatus(WarrantyCardStatus.ACTIVE);
+                card.setSoldBy(SOLD_BY);
                 card.setProductName(snapshot.name() != null && !snapshot.name().isBlank()
                         ? snapshot.name() : fallbackName(item));
                 card.setBrandName(snapshot.brand());
@@ -164,7 +168,7 @@ public class WarrantyCardService {
                 card.getDurationMonths(),
                 card.getStartsOn().toString(),
                 card.getEndsOn().toString(),
-                SOLD_BY,
+                card.getSoldBy() != null && !card.getSoldBy().isBlank() ? card.getSoldBy() : LEGACY_SOLD_BY,
                 coverageText,
                 product);
     }

@@ -90,22 +90,24 @@ public class CookieConsentService {
             String host = uri.getHost();
             if (!Set.of("http", "https").contains(Objects.toString(uri.getScheme(), "")) || host == null) return null;
             host = host.toLowerCase(Locale.ROOT);
+            // The Dithari stores (dithari.com and its regional subdomains) send the same banner.
             return host.length() <= 253 && (host.equals("buyology.online") || host.endsWith(".buyology.online")
+                    || host.equals("dithari.com") || host.endsWith(".dithari.com")
                     || host.equals("localhost") || host.equals("127.0.0.1")) ? host : null;
         } catch (IllegalArgumentException e) { return null; }
     }
 
     public Policy policy() {
         return new Policy(POLICY_VERSION, 180, retentionDays, List.of(
-                new CookieDetail("buyology-consent", "Necessary", "Cookie", "Buyology", "Remembers cookie choices and an anonymous consent reference", "180 days"),
-                new CookieDetail("refresh_token", "Necessary", "HttpOnly cookie", "Buyology API", "Restores your signed-in session; never exposed to the dashboard", "Account session policy"),
-                new CookieDetail("buyology-lang / buyo-region-choice / buyo-signed-in", "Necessary", "Cookie", "Buyology", "Remembers your chosen language, delivery region, and session hint", "Up to 1 year; session hint is shorter"),
-                new CookieDetail("buyo_cart_v1 / buyo_cart_saved_v1 / buyo_wishlist_v1", "Necessary", "Local storage", "Buyology", "Keeps the cart, saved items, and wishlist you request", "Until cleared or synchronized with your account"),
-                new CookieDetail("buyology-theme / buy_assistant_cid / payment references", "Necessary", "Local / session storage", "Buyology", "Your chosen appearance, requested support conversation, and payment recovery", "Preference lifetime or the current tab/session"),
-                new CookieDetail("buy_visitor_id / buy_visit_session", "Analytics", "Local / session storage", "Buyology", "Consented first-party visit counts; the assistant may separately use a browser ID when you request support", "Until cleared / current tab"),
+                new CookieDetail("buyology-consent", "Necessary", "Cookie", "Dithari", "Remembers cookie choices and an anonymous consent reference", "180 days"),
+                new CookieDetail("refresh_token", "Necessary", "HttpOnly cookie", "Dithari API", "Restores your signed-in session; never exposed to the dashboard", "Account session policy"),
+                new CookieDetail("buyology-lang / buyo-region-choice / buyo-signed-in", "Necessary", "Cookie", "Dithari", "Remembers your chosen language, delivery region, and session hint", "Up to 1 year; session hint is shorter"),
+                new CookieDetail("buyo_cart_v1 / buyo_cart_saved_v1 / buyo_wishlist_v1", "Necessary", "Local storage", "Dithari", "Keeps the cart, saved items, and wishlist you request", "Until cleared or synchronized with your account"),
+                new CookieDetail("buyology-theme / buy_assistant_cid / payment references", "Necessary", "Local / session storage", "Dithari", "Your chosen appearance, requested support conversation, and payment recovery", "Preference lifetime or the current tab/session"),
+                new CookieDetail("buy_visitor_id / buy_visit_session", "Analytics", "Local / session storage", "Dithari", "Consented first-party visit counts; the assistant may separately use a browser ID when you request support", "Until cleared / current tab"),
                 new CookieDetail("_ga / _ga_* / _gid / _gat*", "Analytics", "Cookie", "Google Analytics", "Consented page views and site usage", "Provider-controlled; up to 2 years"),
                 new CookieDetail("_fbp / _fbc / _gcl_*", "Marketing", "Cookie", "Meta / Google", "Consented advertising attribution", "Provider-controlled"),
-                new CookieDetail("buyo_meta_pending_purchases / buyo_meta_purchases_sent", "Marketing", "Session / local storage", "Buyology", "Consented purchase attribution and duplicate-event prevention", "Current tab / until cleared")
+                new CookieDetail("buyo_meta_pending_purchases / buyo_meta_purchases_sent", "Marketing", "Session / local storage", "Dithari", "Consented purchase attribution and duplicate-event prevention", "Current tab / until cleared")
         ));
     }
 

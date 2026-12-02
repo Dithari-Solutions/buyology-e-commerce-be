@@ -41,7 +41,7 @@ class PromoCodeReservationTest {
     private final PromoCodeUsageRepository usageRepo = mock(PromoCodeUsageRepository.class);
 
     private final PromoCodeService service = new PromoCodeService(
-            promoRepo, usageRepo, null, null, null, null, null, null, null, null);
+            promoRepo, usageRepo, null, null, null, null, null, null, null, null, null, null, "");
 
     private PromoCode singleUseCode() {
         PromoCode pc = new PromoCode();

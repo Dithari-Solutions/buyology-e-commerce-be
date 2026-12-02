@@ -18,9 +18,9 @@ import java.util.UUID;
  * in PENDING_PAYMENT. A true replay still carries the same outcome and is still rejected.
  *
  * Processing is INSERT-first: a row is written before any state is mutated.
- * A duplicate/replayed webhook collides on the UNIQUE constraint and is
- * rejected (DataIntegrityViolationException), guaranteeing each event is
- * applied at most once even under concurrent delivery.
+ * A duplicate/replayed webhook collides on the UNIQUE constraint and claims nothing
+ * (ProcessedWebhookEventRepository.claim), guaranteeing each event is applied at
+ * most once even under concurrent delivery.
  */
 @Entity
 @Table(name = "processed_webhook_events", uniqueConstraints = {

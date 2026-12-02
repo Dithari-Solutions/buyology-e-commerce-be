@@ -262,11 +262,26 @@ public interface OrderItemRepository extends JpaRepository<OrderItem, UUID> {
      * Items owed to a supplier that are not yet locked into a non-rejected payout
      * request and whose order has been delivered and is not under an active refund
      * request. Used to compute the supplier's currently-owed payout amount.
+     *
+     * <p>Delivered is not the same as paid for, so the money has to have arrived as well: this is
+     * {@code Order.isMoneyCollected()} in JPQL. Without it a parcel delivered on an unpaid order paid
+     * its supplier out of nothing, and a delivered cash order paid out before anyone had banked the
+     * cash. The B2B clause is for bank transfers verified before that flow stamped paidAt: the quote
+     * row is the record of those, and they must stay payable.
      */
     @Query("""
             SELECT i FROM OrderItem i JOIN i.order o
             WHERE i.supplierId = :supplierId
               AND o.status = com.buyology.ecommerce.order.domain.enums.OrderStatus.DELIVERED
+              AND (
+                  (o.paymentMethod = com.buyology.ecommerce.order.domain.enums.OrderPaymentMethod.CASH_ON_DELIVERY
+                      AND o.codCollectedAt IS NOT NULL)
+                  OR ((o.paymentMethod IS NULL
+                          OR o.paymentMethod <> com.buyology.ecommerce.order.domain.enums.OrderPaymentMethod.CASH_ON_DELIVERY)
+                      AND (o.paidAt IS NOT NULL
+                          OR EXISTS (
+                              SELECT 1 FROM com.buyology.ecommerce.b2b.quote.domain.B2bQuote q
+                              WHERE q.orderId = o.id AND q.paymentVerifiedAt IS NOT NULL))))
               AND NOT EXISTS (
                   SELECT 1 FROM com.buyology.ecommerce.payout.domain.PayoutRequestOrderItem proi,
                          com.buyology.ecommerce.payout.domain.PayoutRequest pr

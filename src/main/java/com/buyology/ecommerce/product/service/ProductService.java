@@ -2249,9 +2249,37 @@ public class ProductService {
                 }
             }
             applyPrimaryOption(response, options.get(primaryIndex), target);
+            applyStoreOwnStock(List.of(response));
         } else {
             // Not available in this specific country - fall back to global price for display
             setGlobalPrice(response, productId, displayCurrency, now);
+        }
+    }
+
+    /**
+     * A distributor's region-store listing keeps its own count (V84) and sells only those units. When such a
+     * store is the one a response is priced from, its stock fields describe that store, not Dithari's
+     * product-wide counts, so the card says "in stock" or "out of stock" for what this store can actually
+     * sell, and the cart (which checks the same count) agrees with it. One query for the whole batch; a
+     * response priced from a Dithari store, or with no store, is left exactly as it was.
+     */
+    private void applyStoreOwnStock(List<ProductResponse> responses) {
+        List<UUID> productIds = responses.stream().filter(r -> r.getStoreId() != null && r.getId() != null)
+                .map(ProductResponse::getId).distinct().toList();
+        if (productIds.isEmpty()) return;
+        Map<String, Integer> own = new HashMap<>();
+        for (Object[] row : storeProductRepository.findOwnStockByProductIds(productIds)) {
+            if (row[2] != null) own.put(row[0] + ":" + row[1], ((Number) row[2]).intValue());
+        }
+        if (own.isEmpty()) return;
+        for (ProductResponse response : responses) {
+            Integer units = response.getStoreId() == null ? null : own.get(response.getStoreId() + ":" + response.getId());
+            if (units == null) continue;
+            int count = Math.max(0, units);
+            response.setAvailableQuantity(count);
+            response.setStockQuantity(count);
+            response.setAvailabilityStatus(count > 0 ? Product.AvailabilityStatus.IN_STOCK.name()
+                    : Product.AvailabilityStatus.OUT_OF_STOCK.name());
         }
     }
 
@@ -2508,6 +2536,7 @@ public class ProductService {
             }
             if (includeExtras) applyDeliveryInfo(resp, countryCode);
         }
+        applyStoreOwnStock(responses);
         if (includeExtras) applyRatingsBatch(responses, products);
     }
 

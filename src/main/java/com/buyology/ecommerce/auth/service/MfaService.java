@@ -17,12 +17,14 @@ import org.springframework.transaction.annotation.Transactional;
 import com.buyology.ecommerce.auth.domain.AuthCredentials;
 import com.buyology.ecommerce.auth.domain.MfaCredential;
 import com.buyology.ecommerce.auth.domain.MfaRecoveryCode;
+import com.buyology.ecommerce.auth.domain.RefreshToken;
 import com.buyology.ecommerce.auth.dto.MfaEnrollStartResponse;
 import com.buyology.ecommerce.auth.dto.MfaStatusResponse;
 import com.buyology.ecommerce.auth.dto.SignInResponse;
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
 import com.buyology.ecommerce.auth.repository.MfaCredentialRepository;
 import com.buyology.ecommerce.auth.repository.MfaRecoveryCodeRepository;
+import com.buyology.ecommerce.auth.repository.RefreshTokenRepository;
 import com.buyology.ecommerce.common.audit.AuditService;
 import com.buyology.ecommerce.common.response.ApiResponse;
 import com.buyology.ecommerce.common.utils.SecurityUtils;
@@ -46,6 +48,13 @@ public class MfaService {
     // Crockford-style alphabet: no 0/O/1/I/L ambiguity.
     private static final char[] RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".toCharArray();
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final String ALREADY_ENROLLED =
+            "Two-factor authentication is already set up. Sign in with your authenticator, or ask an "
+                    + "administrator to reset it.";
+    private static final String TOO_MANY_WRONG_CODES = "Too many incorrect codes. Please try again later.";
+    private static final String SECRET_UNREADABLE =
+            "Your authenticator can no longer be checked. Sign in with one of your recovery codes, or ask a "
+                    + "super admin to reset your two-factor authentication.";
 
     private final MfaCredentialRepository mfaCredentialRepository;
     private final MfaRecoveryCodeRepository mfaRecoveryCodeRepository;
@@ -54,6 +63,7 @@ public class MfaService {
     private final TotpService totpService;
     private final MfaTicketService ticketService;
     private final AuditService auditService;
+    private final RefreshTokenRepository refreshTokenRepository;
 
     public MfaService(
             MfaCredentialRepository mfaCredentialRepository,
@@ -62,7 +72,8 @@ public class MfaService {
             MfaSecretCipher cipher,
             TotpService totpService,
             MfaTicketService ticketService,
-            AuditService auditService) {
+            AuditService auditService,
+            RefreshTokenRepository refreshTokenRepository) {
         this.mfaCredentialRepository = mfaCredentialRepository;
         this.mfaRecoveryCodeRepository = mfaRecoveryCodeRepository;
         this.authCredentialRepository = authCredentialRepository;
@@ -70,6 +81,7 @@ public class MfaService {
         this.totpService = totpService;
         this.ticketService = ticketService;
         this.auditService = auditService;
+        this.refreshTokenRepository = refreshTokenRepository;
     }
 
     /** Outcome of a code verification that, on success, lets the caller issue tokens. */
@@ -118,11 +130,20 @@ public class MfaService {
             return ApiResponse.failure(HttpStatus.UNAUTHORIZED, "Account not found");
         }
 
+        MfaCredential mfa = mfaCredentialRepository.findByUserId(credentials.getUserId())
+                .orElseGet(MfaCredential::new);
+
+        // An ENROLL ticket outlives the enrolment it was issued for by up to ten minutes. Honouring it
+        // here would let someone with the password replace a working authenticator with their own.
+        // Losing a phone goes through a superadmin's reset, which deletes this row.
+        if (Boolean.TRUE.equals(mfa.getEnabled())) {
+            ticketService.invalidate(mfaToken);
+            return ApiResponse.failure(HttpStatus.CONFLICT, ALREADY_ENROLLED);
+        }
+
         // Generate a fresh secret each time start is called; it stays unconfirmed
         // (enabled=false) until a valid code is submitted.
         String secret = totpService.generateSecret();
-        MfaCredential mfa = mfaCredentialRepository.findByUserId(credentials.getUserId())
-                .orElseGet(MfaCredential::new);
         mfa.setUserId(credentials.getUserId());
         mfa.setSecretEncrypted(cipher.encrypt(secret));
         mfa.setEnabled(false);
@@ -155,9 +176,18 @@ public class MfaService {
                     "Enrollment has not been started. Please restart setup.");
         }
 
-        String secret = cipher.decrypt(mfa.getSecretEncrypted());
-        if (!totpService.verifyCode(secret, code)) {
+        if (Boolean.TRUE.equals(mfa.getEnabled())) {
+            ticketService.invalidate(mfaToken);
+            return MfaResult.error(HttpStatus.CONFLICT, ALREADY_ENROLLED);
+        }
+
+        if (ticketService.isAccountLocked(credentials.getId())) {
+            return MfaResult.error(HttpStatus.TOO_MANY_REQUESTS, TOO_MANY_WRONG_CODES);
+        }
+
+        if (!consumeCode(mfa, code)) {
             int remaining = ticketService.recordFailedAttempt(mfaToken);
+            ticketService.recordAccountFailure(credentials.getId());
             return MfaResult.error(HttpStatus.UNAUTHORIZED, invalidCodeMessage(remaining));
         }
 
@@ -167,6 +197,7 @@ public class MfaService {
 
         List<String> recoveryCodes = regenerateCodes(credentials.getUserId());
         ticketService.invalidate(mfaToken);
+        ticketService.clearAccountFailures(credentials.getId());
         auditService.logSuccess("MFA_ENROLL", "Users", credentials.getUserId().toString());
         log.info("2FA enrolled for user {}", credentials.getUserId());
 
@@ -193,22 +224,33 @@ public class MfaService {
             return MfaResult.error(HttpStatus.BAD_REQUEST, "Two-factor authentication is not set up for this account.");
         }
 
+        if (ticketService.isAccountLocked(credentials.getId())) {
+            return MfaResult.error(HttpStatus.TOO_MANY_REQUESTS, TOO_MANY_WRONG_CODES);
+        }
+
         String normalized = code == null ? "" : code.trim().replace("-", "").replace(" ", "").toUpperCase();
 
         boolean ok;
         if (normalized.matches("\\d{6}")) {
-            ok = totpService.verifyCode(cipher.decrypt(mfa.getSecretEncrypted()), normalized);
+            // The key the secret was written under is gone (MFA_SECRET_ENCRYPTION_KEY changed). Not a
+            // wrong code, so it costs no attempt; recovery codes are hashes and still work.
+            if (!readable(mfa)) {
+                return MfaResult.error(HttpStatus.CONFLICT, SECRET_UNREADABLE);
+            }
+            ok = consumeCode(mfa, normalized);
         } else {
             ok = consumeRecoveryCode(credentials.getUserId(), normalized);
         }
 
         if (!ok) {
             int remaining = ticketService.recordFailedAttempt(mfaToken);
+            ticketService.recordAccountFailure(credentials.getId());
             auditService.logFailure("MFA_VERIFY", "Users", credentials.getUserId().toString(), "invalid_code");
             return MfaResult.error(HttpStatus.UNAUTHORIZED, invalidCodeMessage(remaining));
         }
 
         ticketService.invalidate(mfaToken);
+        ticketService.clearAccountFailures(credentials.getId());
         auditService.logSuccess("MFA_VERIFY", "Users", credentials.getUserId().toString());
         return MfaResult.ok(credentials.getId(), null);
     }
@@ -234,28 +276,91 @@ public class MfaService {
         if (mfa == null || !Boolean.TRUE.equals(mfa.getEnabled())) {
             return ApiResponse.failure(HttpStatus.BAD_REQUEST, "Two-factor authentication is not enabled.");
         }
-        if (!totpService.verifyCode(cipher.decrypt(mfa.getSecretEncrypted()), code)) {
+        // A hit here hands over fresh recovery codes, so it counts against the same limit as a sign-in.
+        List<UUID> logins = authCredentialRepository.findByUserId(userId).stream()
+                .map(AuthCredentials::getId)
+                .toList();
+        if (logins.stream().anyMatch(ticketService::isAccountLocked)) {
+            return ApiResponse.failure(HttpStatus.TOO_MANY_REQUESTS, TOO_MANY_WRONG_CODES);
+        }
+        if (!readable(mfa)) {
+            return ApiResponse.failure(HttpStatus.CONFLICT, SECRET_UNREADABLE);
+        }
+        if (!consumeCode(mfa, code)) {
+            logins.forEach(ticketService::recordAccountFailure);
             return ApiResponse.failure(HttpStatus.UNAUTHORIZED, "Invalid authenticator code.");
         }
+        logins.forEach(ticketService::clearAccountFailures);
         List<String> codes = regenerateCodes(userId);
         auditService.logSuccess("MFA_RECOVERY_REGEN", "Users", userId.toString());
         return ApiResponse.success(codes, "New recovery codes generated. Save them somewhere safe.");
     }
 
-    /** SUPERADMIN-only: wipe a user's 2FA so they must re-enroll on next login (lost-device recovery). */
+    /**
+     * SUPERADMIN-only: wipe a user's 2FA so they must re-enroll on next login (lost-device recovery).
+     *
+     * <p>It also ends every session the user has, as a password reset does. A reset follows a lost or
+     * stolen phone, and whoever holds a session from before it should not keep it while the account
+     * has no second factor; the user signs in again and sets up the new phone straight away.
+     */
     @Transactional
     public ResponseEntity<ApiResponse<String>> resetForUser(UUID targetUserId) {
         mfaRecoveryCodeRepository.deleteByUserId(targetUserId);
         int removed = mfaCredentialRepository.deleteByUserId(targetUserId);
+        if (removed > 0) {
+            Instant now = Instant.now();
+            for (AuthCredentials login : authCredentialRepository.findByUserId(targetUserId)) {
+                // The version ends access tokens already issued; the revoke ends the refresh tokens.
+                login.setTokenVersion(login.getTokenVersion() + 1);
+                authCredentialRepository.save(login);
+                refreshTokenRepository.revokeSessions(login, RefreshToken.RevokeReason.ADMIN_ACTION, now);
+            }
+        }
         auditService.log("MFA_RESET", "Users", targetUserId.toString(), "SUCCESS",
                 "reset_by=" + safeCurrentUser());
         log.warn("2FA reset for user {} by {}", targetUserId, safeCurrentUser());
         return ApiResponse.success(null,
-                removed > 0 ? "Two-factor authentication has been reset. The user must re-enroll on next sign-in."
+                removed > 0 ? "Two-factor authentication has been reset and the user's sessions ended. They "
+                                    + "set up their authenticator again on their next sign-in."
                             : "This user did not have two-factor authentication configured.");
     }
 
     // ── Internals ─────────────────────────────────────────────────────────────
+
+    /**
+     * Checks a TOTP code and spends its time step, so anyone who saw the code cannot use it again in
+     * the seconds it stays valid. Someone typing the same code twice waits for the next one.
+     */
+    private boolean consumeCode(MfaCredential mfa, String code) {
+        String secret = cipher.decrypt(mfa.getSecretEncrypted());
+        Long step = totpService.matchingStep(secret, code);
+        if (step == null || mfaCredentialRepository.claimTimeStep(mfa.getId(), step) == 0) {
+            return false;
+        }
+        // The claim is a bulk update, so the entity has not seen it, and saving the entity afterwards
+        // would otherwise write the old value back over it.
+        mfa.setLastUsedStep(step);
+        // Written under the JWT-derived key before MFA_SECRET_ENCRYPTION_KEY was set: move it to the
+        // dedicated key now, so a later JWT secret rotation cannot strand it.
+        if (cipher.isLegacy(mfa.getSecretEncrypted())) {
+            mfa.setSecretEncrypted(cipher.encrypt(secret));
+            mfaCredentialRepository.save(mfa);
+            log.info("2FA secret of user {} moved to the dedicated encryption key", mfa.getUserId());
+        }
+        return true;
+    }
+
+    /** Whether the stored secret still opens with a configured key. */
+    private boolean readable(MfaCredential mfa) {
+        try {
+            cipher.decrypt(mfa.getSecretEncrypted());
+            return true;
+        } catch (IllegalStateException e) {
+            log.error("2FA secret of user {} cannot be decrypted with MFA_SECRET_ENCRYPTION_KEY or the JWT "
+                    + "secret; it needs a superadmin reset or a recovery code", mfa.getUserId());
+            return false;
+        }
+    }
 
     private List<String> regenerateCodes(UUID userId) {
         mfaRecoveryCodeRepository.deleteByUserId(userId);
@@ -275,11 +380,7 @@ public class MfaService {
         Optional<MfaRecoveryCode> match =
                 mfaRecoveryCodeRepository.findByUserIdAndCodeHashAndUsedFalse(userId, hash);
         if (match.isEmpty()) return false;
-        MfaRecoveryCode rc = match.get();
-        rc.setUsed(true);
-        rc.setUsedAt(Instant.now());
-        mfaRecoveryCodeRepository.save(rc);
-        return true;
+        return mfaRecoveryCodeRepository.claim(match.get().getId(), Instant.now()) == 1;
     }
 
     private static String randomRecoveryCode() {

@@ -44,10 +44,8 @@ public class AdminAuthController {
     @Operation(
         summary = "Verify OTP and complete admin registration",
         description = "Verifies the OTP and creates the ADMIN account. " +
-                "Access token is returned in the JSON body. " +
-                "Refresh token is delivered as an HttpOnly Set-Cookie header " +
-                "(Path=/auth/refresh, MaxAge=7d). " +
-                "NOTE: Swagger UI cannot display HttpOnly cookies — use curl or Postman to inspect."
+                "No session is issued (data is null): the caller is the superadmin who created the " +
+                "account, and the new admin signs in, and sets up two-factor sign-in, on their own."
     )
     @PreAuthorize("hasRole('SUPERADMIN')")
     @PostMapping("/verify-otp")

@@ -17,4 +17,13 @@ public interface MfaCredentialRepository extends JpaRepository<MfaCredential, UU
     @Modifying
     @Query("delete from MfaCredential m where m.userId = :userId")
     int deleteByUserId(@Param("userId") UUID userId);
+
+    /**
+     * Spends a TOTP time step, or returns 0 when it, or a later one, already was. One statement, so
+     * two requests carrying the same code cannot both get through.
+     */
+    @Modifying
+    @Query("update MfaCredential m set m.lastUsedStep = :step "
+            + "where m.id = :id and (m.lastUsedStep is null or m.lastUsedStep < :step)")
+    int claimTimeStep(@Param("id") UUID id, @Param("step") long step);
 }

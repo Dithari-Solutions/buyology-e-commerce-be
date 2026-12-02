@@ -78,7 +78,7 @@ public class QuiqupOrderMapper {
         ObjectNode root = objectMapper.createObjectNode();
         root.put("kind", props.getDispatch().getKind());
         root.put("partner_order_id", partnerOrderId(order));
-        root.put("notes", "Buyology order " + partnerOrderId(order));
+        root.put("notes", "Dithari order " + partnerOrderId(order));
 
         // What the courier is asked to collect at the door.
         //
@@ -103,7 +103,7 @@ public class QuiqupOrderMapper {
         }
 
         root.set("origin", originNode(origin, originContactPhone,
-                "Collect 1 parcel for Buyology order " + partnerOrderId(order)
+                "Collect 1 parcel for Dithari order " + partnerOrderId(order)
                         + ". Contents: " + contentsSummary(items)));
         root.set("destination", destinationNode(order));
         root.set("items", itemsNode(items));

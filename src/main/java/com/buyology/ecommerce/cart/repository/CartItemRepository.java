@@ -22,6 +22,27 @@ public interface CartItemRepository extends JpaRepository<CartItem, UUID> {
 
     Optional<CartItem> findByCartIdAndProductIdAndVariantIdIsNull(UUID cartId, UUID productId);
 
+    /**
+     * The selected lines of a shopper's open carts, newest cart first.
+     *
+     * <p>For the promo preview, which needs what each product costs and is only told a basket total.
+     * Across credentials because the preview knows the user and not which login they used, and a
+     * projection because it runs outside a transaction when open-in-view is off.
+     */
+    @Query("""
+            SELECT new com.buyology.ecommerce.cart.repository.OpenCartLine(
+                       c.id, c.currency, ci.product.id, ci.totalPrice)
+            FROM CartItem ci
+            JOIN ci.cart c
+            JOIN c.authCredential a
+            WHERE a.userId = :userId
+              AND ci.selected = true
+              AND c.status IN (com.buyology.ecommerce.cart.domain.Cart.CartStatus.ACTIVE,
+                               com.buyology.ecommerce.cart.domain.Cart.CartStatus.CHECKED_OUT)
+            ORDER BY c.updatedAt DESC
+            """)
+    List<OpenCartLine> findOpenCartLinesByUserId(@Param("userId") UUID userId);
+
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Transactional
     @Query("DELETE FROM CartItem ci WHERE ci.cart.id = :cartId")

@@ -181,7 +181,7 @@ public class GiveawayService {
         String handle = normalizeHandle(rawHandle);
         if (handle == null) {
             throw new IllegalArgumentException(
-                    "That does not look like an Instagram username. Use the name from your profile URL, e.g. buyology.online.");
+                    "That does not look like an Instagram username. Use the name from your profile URL, e.g. your.name.");
         }
         // Checked on the write, not just advertised by the status endpoint. The verified phone is
         // the anti-abuse rule rather than a courtesy: it is what stops one person entering from

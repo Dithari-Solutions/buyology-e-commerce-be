@@ -186,7 +186,7 @@ public class CartService {
         }
 
         Product product = productRepository.findById(request.getProductId()).orElse(null);
-        if (product == null || "DELETED".equals(product.getStatus())) {
+        if (product == null || "DELETED".equals(product.getStatus()) || product.getDeletedAt() != null) {
             log.warn("addItem rejected — productId={} not found or deleted [authCredentialId={}]",
                     request.getProductId(), authCredentialId);
             return ApiResponse.failure(HttpStatus.NOT_FOUND, "Product not found");
@@ -196,7 +196,12 @@ public class CartService {
         // product page used to be the only thing enforcing this, so any direct call to this
         // endpoint — or the published mobile app, which cannot be updated as fast as the web —
         // added it to the cart regardless.
-        if (product.getAvailabilityStatus() == Product.AvailabilityStatus.OUT_OF_STOCK) {
+        //
+        // Except in a distributor's region store, whose listing keeps its own count (V84): the product-wide
+        // flag describes Dithari's units, not that store's, and the ceiling below checks the store's own.
+        if (product.getAvailabilityStatus() == Product.AvailabilityStatus.OUT_OF_STOCK
+                && (request.getStoreId() == null
+                    || storeProductRepository.findStockOnHand(request.getStoreId(), product.getId()).isEmpty())) {
             log.warn("addItem rejected — productId={} is OUT_OF_STOCK [authCredentialId={}]",
                     request.getProductId(), authCredentialId);
             return ApiResponse.failure(HttpStatus.CONFLICT, "This product is out of stock.");
@@ -235,9 +240,10 @@ public class CartService {
         }
         StoreProduct storeProduct = storeProductRepository
                 .findByStore_IdAndProduct_IdAndIsActiveTrue(request.getStoreId(), product.getId())
+                .filter(StoreProduct::isOnConsumerSale)
                 .orElse(null);
         if (storeProduct == null) {
-            log.warn("addItem rejected — no active StoreProduct for storeId={} productId={} [authCredentialId={}]",
+            log.warn("addItem rejected — no StoreProduct on sale for storeId={} productId={} [authCredentialId={}]",
                     request.getStoreId(), request.getProductId(), authCredentialId);
             return ApiResponse.failure(HttpStatus.NOT_FOUND, "Product is not available in the selected store");
         }
@@ -339,6 +345,12 @@ public class CartService {
                         || product.getAvailabilityStatus() == Product.AvailabilityStatus.PRE_ORDER)
                         ? null
                         : product.getStockQuantity();
+            }
+            // A distributor's region-store listing sells only the units in that store (V84), exactly as
+            // OrderService.createOrder takes them; the product-wide counts above are Dithari's. Loaded in this
+            // transaction a moment ago, so the entity's figure is current.
+            if (storeProduct.keepsOwnStock()) {
+                availableUnits = storeProduct.getStockOnHand();
             }
         }
 
@@ -462,6 +474,14 @@ public class CartService {
         }
         Product p = item.getProduct();
 
+        // A distributor's region-store listing: the store's own count, never the product-wide ones (V84).
+        if (item.getStoreId() != null) {
+            Optional<Integer> own = storeProductRepository.findStockOnHand(item.getStoreId(), p.getId());
+            if (own.isPresent()) {
+                return own.get();
+            }
+        }
+
         // A stated count wins, and needs no switch: available_quantity is null until an admin
         // vouches for a figure, so there is no untrustworthy history to guard against here — which
         // is the whole reason it is a separate column from stockQuantity (see V55).
@@ -526,9 +546,7 @@ public class CartService {
     public ResponseEntity<ApiResponse<Void>> clearCart(UUID authCredentialId) {
         requireOwnedCredential(authCredentialId);
         // Accept both ACTIVE and CHECKED_OUT carts so this endpoint works after checkout
-        Cart cart = cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(authCredentialId, Cart.CartStatus.ACTIVE)
-                .or(() -> cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(authCredentialId, Cart.CartStatus.CHECKED_OUT))
-                .orElse(null);
+        Cart cart = lockedOpenCart(authCredentialId);
         if (cart == null) {
             return ApiResponse.failure(HttpStatus.NOT_FOUND, "No active cart found");
         }
@@ -555,13 +573,10 @@ public class CartService {
 
         requireOwnedCredential(authCredentialId);
 
-        Cart cart = cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(authCredentialId, Cart.CartStatus.ACTIVE).orElse(null);
-        if (cart == null) {
-            // No ACTIVE cart — a previous attempt may have left it CHECKED_OUT without a
-            // completed payment (a SUCCESS would have marked it ABANDONED). Re-use that
-            // cart so the user can retry instead of getting a dead-end 404.
-            cart = cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(authCredentialId, Cart.CartStatus.CHECKED_OUT).orElse(null);
-        }
+        // No ACTIVE cart means a previous attempt may have left it CHECKED_OUT without a completed
+        // payment (a SUCCESS would have marked it ABANDONED). Re-use that cart so the user can retry
+        // instead of getting a dead-end 404.
+        Cart cart = lockedOpenCart(authCredentialId);
         if (cart == null) {
             log.warn("checkout rejected — no active cart [authCredentialId={}]", authCredentialId);
             return ApiResponse.failure(HttpStatus.NOT_FOUND, "No active cart found");
@@ -595,15 +610,17 @@ public class CartService {
     public ResponseEntity<ApiResponse<CartResponse>> setItemSelection(
             UUID authCredentialId, UUID cartItemId, boolean selected) {
         requireOwnedCredential(authCredentialId);
-        CartItem item = cartItemRepository.findById(cartItemId).orElse(null);
-        if (item == null || item.getCart() == null
-                || item.getCart().getAuthCredential() == null
-                || !authCredentialId.equals(item.getCart().getAuthCredential().getId())) {
+        // Through findEditableCart like every other edit, which is what makes this one safe: it takes
+        // the row lock, and it resumes a CHECKED_OUT cart. This used to find the line by id and change
+        // it in place, so a basket could be changed underneath a checkout that was already under way,
+        // with nothing to tell createOrder the cart was not what it had been.
+        Cart cart = findEditableCart(authCredentialId);
+        CartItem item = cart == null ? null : cartItemRepository.findById(cartItemId).orElse(null);
+        if (item == null || !item.getCart().getId().equals(cart.getId())) {
             return ApiResponse.failure(HttpStatus.NOT_FOUND, "Cart item not found");
         }
         item.setSelected(selected);
         cartItemRepository.save(item);
-        Cart cart = item.getCart();
         recalculateCartTotal(cart);
         return ApiResponse.success(buildCartResponse(cart, Collections.emptySet()), "Selection updated");
     }
@@ -654,11 +671,7 @@ public class CartService {
      * <p>Never creates. Callers that must have a cart use {@link #findOrCreateActiveCart}.
      */
     private Cart findEditableCart(UUID authCredentialId) {
-        Cart cart = cartRepository
-                .findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(authCredentialId, Cart.CartStatus.ACTIVE)
-                .or(() -> cartRepository.findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(
-                        authCredentialId, Cart.CartStatus.CHECKED_OUT))
-                .orElse(null);
+        Cart cart = lockedOpenCart(authCredentialId);
         if (cart != null && cart.getStatus() == Cart.CartStatus.CHECKED_OUT) {
             log.debug("findEditableCart — resuming CHECKED_OUT cart {} for authCredentialId={} (shopper is editing again)",
                     cart.getId(), authCredentialId);
@@ -668,21 +681,53 @@ public class CartService {
         return cart;
     }
 
+    /**
+     * The shopper's cart in this status with its row lock held, or null when there is none.
+     *
+     * <p>Every write to a cart starts here or at {@link #createOrResumeUnderLock}, and reads the lines
+     * only afterwards: see {@code CartRowLock}. A request may have queued behind another for this lock,
+     * so the status is judged again once it is held. A payment settling in the meantime closes the
+     * cart, and editing a closed cart would lose the change.
+     */
+    private Cart lockedCart(UUID authCredentialId, Cart.CartStatus status) {
+        Cart cart = cartRepository
+                .findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(authCredentialId, status)
+                .orElse(null);
+        if (cart == null) {
+            return null;
+        }
+        cartRepository.lockForEdit(cart);
+        return cart.getStatus() == status ? cart : null;
+    }
+
+    /** The ACTIVE cart, or failing that the CHECKED_OUT one the shopper is still holding, locked. */
+    private Cart lockedOpenCart(UUID authCredentialId) {
+        Cart active = lockedCart(authCredentialId, Cart.CartStatus.ACTIVE);
+        return active != null ? active : lockedCart(authCredentialId, Cart.CartStatus.CHECKED_OUT);
+    }
+
+    /**
+     * For reading the cart, so one thing differs from every other caller: a checkout that won the race
+     * for the lock while this read queued is left as it is. Resuming it here would flip the cart back
+     * to ACTIVE between {@code POST /checkout} and the {@code POST /orders} that follows it, and the
+     * shopper's order would be refused because a page happened to load.
+     */
     private Cart findOrCreateActiveCart(UUID authCredentialId) {
         Cart active = cartRepository
                 .findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(authCredentialId, Cart.CartStatus.ACTIVE)
                 .orElse(null);
         if (active != null) {
-            return active;
+            cartRepository.lockForEdit(active);
+            if (active.getStatus() != Cart.CartStatus.ABANDONED) {
+                return active;
+            }
         }
         return createOrResumeUnderLock(
                 authCredentialRepository.findById(authCredentialId).orElseThrow());
     }
 
     private Cart findOrCreateActiveCart(AuthCredentials authCredential) {
-        Cart active = cartRepository
-                .findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(authCredential.getId(), Cart.CartStatus.ACTIVE)
-                .orElse(null);
+        Cart active = lockedCart(authCredential.getId(), Cart.CartStatus.ACTIVE);
         if (active != null) {
             return active;
         }
@@ -705,7 +750,7 @@ public class CartService {
      * <p>Locking the credential row closes both. The second caller blocks until the first commits
      * and then re-reads, finding the cart that was just created instead of racing it. The lock is
      * held by Postgres rather than the JVM, so it works across replicas, and it is taken only on
-     * the path that creates — an existing cart is returned above without locking anything.
+     * the path that creates — an existing ACTIVE cart is returned above under its own row lock.
      *
      * <p>MUST run inside the caller's transaction, which is why this carries no
      * {@code @Transactional} of its own: it is reached by self-invocation, so an annotation here
@@ -720,18 +765,14 @@ public class CartService {
 
         // Re-read under the lock: the request we were racing may have created the cart while we
         // waited, and creating a second one now is the bug this lock exists to prevent.
-        Cart active = cartRepository
-                .findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(authCredentialId, Cart.CartStatus.ACTIVE)
-                .orElse(null);
+        Cart active = lockedCart(authCredentialId, Cart.CartStatus.ACTIVE);
         if (active != null) {
             return active;
         }
 
         // If a CHECKED_OUT cart exists, payment never reached SUCCESS (success would have marked it
         // ABANDONED). Revert it to ACTIVE with items intact so the customer can resume.
-        Cart stale = cartRepository
-                .findFirstByAuthCredentialIdAndStatusOrderByUpdatedAtDesc(authCredentialId, Cart.CartStatus.CHECKED_OUT)
-                .orElse(null);
+        Cart stale = lockedCart(authCredentialId, Cart.CartStatus.CHECKED_OUT);
         if (stale != null) {
             log.debug("findOrCreateActiveCart — resuming CHECKED_OUT cart {} for authCredentialId={} (preserving items)",
                     stale.getId(), authCredentialId);
@@ -742,15 +783,12 @@ public class CartService {
     }
 
     private void recalculateCartTotal(Cart cart) {
-        // cart.totalPrice is BY DEFINITION the SELECTED subtotal — the number the shopper is about
-        // to be charged. OrderService prices the order from it, calculateShippingFee's
-        // free-delivery threshold reads it, and the promo validator is judged against it. Summing
-        // unticked rows into it is exactly the mismatch the selection flag exists to end.
-        List<CartItem> items = cartItemRepository.findByCartIdAndSelectedTrue(cart.getId());
-        BigDecimal total = items.stream()
-                .map(CartItem::getTotalPrice)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-        cart.setTotalPrice(total);
+        // cart.totalPrice is BY DEFINITION the SELECTED subtotal — the number the shopper is shown
+        // as what they are about to be charged. Summing unticked rows into it is exactly the mismatch
+        // the selection flag exists to end. It is a cached copy for display: the order is priced from
+        // the lines themselves, and refuses to go ahead if this has understated them.
+        cart.setTotalPrice(CartLinePricing.subtotalOf(
+                cartItemRepository.findByCartIdAndSelectedTrue(cart.getId())));
         cartRepository.save(cart);
     }
 
@@ -936,7 +974,7 @@ public class CartService {
      *         Empty when nothing changed, which is the overwhelmingly common case and costs ONE query
      *         for the whole basket. A line whose struck-through "was" figure moved on its own is
      *         re-stamped but left out: nothing the customer pays has changed, so there is no price
-     *         change to announce and no total to recompute.
+     *         change to announce.
      */
     private Map<UUID, BigDecimal> repriceCartItems(Cart cart, List<CartItem> items) {
         // One instant for the whole cart. Read per line, two lines of one basket could be judged
@@ -988,8 +1026,17 @@ public class CartService {
                         cart.getId());
             }
         }
-        if (!moved.isEmpty()) {
-            recalculateCartTotal(cart);
+        // Every read, and not only when a line moved: a total that drifted from its lines in the past
+        // is corrected here, in memory and with no extra query, so the shopper sees the true figure. It
+        // is also what lets a checkout refused over such a total go through once they reload.
+        BigDecimal selected = CartLinePricing.subtotalOf(items.stream().filter(CartItem::isSelected).toList());
+        if (cart.getTotalPrice() == null || cart.getTotalPrice().compareTo(selected) != 0) {
+            if (moved.isEmpty()) {
+                log.warn("[CART] Cart {} stored a total of {} over selected lines adding up to {}; corrected",
+                        cart.getId(), cart.getTotalPrice(), selected);
+            }
+            cart.setTotalPrice(selected);
+            cartRepository.save(cart);
         }
         return moved;
     }

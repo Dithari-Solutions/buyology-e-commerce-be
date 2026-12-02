@@ -3,6 +3,7 @@ package com.buyology.ecommerce.repair.service;
 import com.buyology.ecommerce.auth.domain.AuthCredentials;
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
 import com.buyology.ecommerce.common.service.EmailService;
+import com.buyology.ecommerce.common.utils.FileValidationUtils;
 import com.buyology.ecommerce.currency.service.CurrencyExchangeService;
 import com.buyology.ecommerce.infrastructure.external.ContaboObjectService;
 import com.buyology.ecommerce.payment.dto.CourierFeeChargeRequest;
@@ -599,23 +600,17 @@ public class RepairService {
         for (MultipartFile image : images) {
             if (image == null || image.isEmpty()) continue;
             if (keys.size() >= MAX_IMAGES) break;
-            String filename = image.getOriginalFilename();
-            if (filename == null || filename.isBlank()) filename = "image";
-            String key = "repairs/" + UUID.randomUUID() + "/" + filename;
-            keys.add(contaboObjectService.uploadFile(key, image));
+            FileValidationUtils.CustomerImage checked = FileValidationUtils.inspectCustomerImage(image);
+            // Generated, never the client's: these keys are stored newline-joined, and a file name
+            // carrying a line feed would otherwise become a second key of the customer's choosing.
+            String key = "repairs/" + UUID.randomUUID() + "/image." + checked.extension();
+            keys.add(contaboObjectService.uploadFile(key, image, checked.contentType()));
         }
         return keys.isEmpty() ? null : String.join("\n", keys);
     }
 
     private RepairRequestResponse toResponse(RepairRequest request) {
-        List<String> imageUrls = new ArrayList<>();
-        if (request.getImageKeys() != null && !request.getImageKeys().isBlank()) {
-            for (String key : request.getImageKeys().split("\n")) {
-                if (key != null && !key.isBlank()) {
-                    imageUrls.add(contaboObjectService.getPresignedUrl(key.trim()));
-                }
-            }
-        }
+        List<String> imageUrls = contaboObjectService.getPresignedUrlsUnder("repairs/", request.getImageKeys());
         String branchName = null;
         String branchAddress = null;
         if (request.getStoreLocationId() != null) {

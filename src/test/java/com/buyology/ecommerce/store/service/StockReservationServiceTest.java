@@ -5,6 +5,7 @@ import com.buyology.ecommerce.order.domain.OrderItem;
 import com.buyology.ecommerce.order.repository.OrderItemRepository;
 import com.buyology.ecommerce.product.domain.Product;
 import com.buyology.ecommerce.product.repository.ProductRepository;
+import com.buyology.ecommerce.store.repository.StoreProductRepository;
 import com.buyology.ecommerce.store.repository.StoreProductVariantRepository;
 import org.junit.jupiter.api.Test;
 
@@ -35,8 +36,9 @@ class StockReservationServiceTest {
     private final OrderItemRepository itemRepo = mock(OrderItemRepository.class);
     private final StoreProductVariantRepository variantRepo = mock(StoreProductVariantRepository.class);
     private final ProductRepository productRepo = mock(ProductRepository.class);
+    private final StoreProductRepository storeProductRepo = mock(StoreProductRepository.class);
     private final StockReservationService service =
-            new StockReservationService(itemRepo, variantRepo, productRepo);
+            new StockReservationService(itemRepo, variantRepo, productRepo, storeProductRepo);
 
     private static Order reservedOrder() {
         Order o = new Order();
@@ -203,5 +205,97 @@ class StockReservationServiceTest {
     @Test
     void aNullOrderIsANoOp() {
         assertFalse(service.releaseForOrder(null));
+    }
+
+    // ── A distributor store's own stock (V84) ────────────────────────────────
+
+    private static OrderItem storeLine(UUID variantId, int qty) {
+        OrderItem i = item(variantId, STORE, qty);
+        i.setStoreStockTaken(true);
+        return i;
+    }
+
+    @Test
+    void aStoreStockLineGoesBackToTheStoreAndNeverToTheProductWideCounts() {
+        Order order = reservedOrder();
+        itemsAre(storeLine(null, 4));
+        when(storeProductRepo.returnStoreStock(STORE, PRODUCT, 4)).thenReturn(1);
+
+        assertTrue(service.releaseForOrder(order));
+
+        verify(storeProductRepo).returnStoreStock(STORE, PRODUCT, 4);
+        // Those are Dithari's units; this line never took any of them.
+        verifyNoInteractions(productRepo);
+        verifyNoInteractions(variantRepo);
+        assertNotNull(order.getStockRestoredAt());
+    }
+
+    @Test
+    void aStoreStockVariantLineGoesBackToItsStoreVariantRowOnly() {
+        Order order = reservedOrder();
+        itemsAre(storeLine(VARIANT, 2));
+        when(variantRepo.incrementStock(STORE, PRODUCT, VARIANT, 2)).thenReturn(1);
+
+        service.releaseForOrder(order);
+
+        verify(variantRepo).incrementStock(STORE, PRODUCT, VARIANT, 2);
+        verifyNoInteractions(productRepo);
+        verify(storeProductRepo, never()).returnStoreStock(any(), any(), anyInt());
+    }
+
+    @Test
+    void aMixedOrderReturnsEachLineToWhereItCameFrom() {
+        // A Dithari line and a distributor line in one order (two stores of one country).
+        Order order = reservedOrder();
+        OrderItem dithari = item(null, STORE, 1);
+        itemsAre(dithari, storeLine(null, 3));
+        when(storeProductRepo.returnStoreStock(STORE, PRODUCT, 3)).thenReturn(1);
+
+        service.releaseForOrder(order);
+
+        verify(productRepo).returnAvailableQuantity(PRODUCT, 1);
+        verify(productRepo).incrementStock(PRODUCT, 1);
+        verify(storeProductRepo).returnStoreStock(STORE, PRODUCT, 3);
+        verify(productRepo, never()).returnAvailableQuantity(PRODUCT, 3);
+    }
+
+    @Test
+    void aReturnedDistributorOrderGoesBackOnTheShelfExactlyOnce() {
+        Order order = reservedOrder();
+        itemsAre(storeLine(null, 2));
+        when(storeProductRepo.returnStoreStock(STORE, PRODUCT, 2)).thenReturn(1);
+
+        assertTrue(service.returnToStoreStock(order));
+        assertNotNull(order.getStockRestoredAt());
+        // The second "received" (a retried request, a second refund request for the same order) returns nothing.
+        assertFalse(service.returnToStoreStock(order));
+
+        verify(storeProductRepo, times(1)).returnStoreStock(STORE, PRODUCT, 2);
+        verifyNoInteractions(productRepo);
+    }
+
+    @Test
+    void aReturnedDithariOrderIsNotRestockedAsBefore() {
+        // Dithari's stores keep their behaviour: a refunded order's units were never put back automatically.
+        Order order = reservedOrder();
+        itemsAre(item(VARIANT, STORE, 1), item(null, STORE, 2));
+
+        assertFalse(service.returnToStoreStock(order));
+
+        assertNull(order.getStockRestoredAt(), "no stamp, so nothing about the order changes");
+        verifyNoInteractions(productRepo);
+        verifyNoInteractions(variantRepo);
+        verify(storeProductRepo, never()).returnStoreStock(any(), any(), anyInt());
+    }
+
+    @Test
+    void aCancelledOrderIsNotReturnedAgainWhenItsGoodsComeBack() {
+        Order order = reservedOrder();
+        order.setStockRestoredAt(Instant.now());   // the cancellation already gave the units back
+
+        assertFalse(service.returnToStoreStock(order));
+
+        verifyNoInteractions(itemRepo);
+        verifyNoInteractions(storeProductRepo);
     }
 }

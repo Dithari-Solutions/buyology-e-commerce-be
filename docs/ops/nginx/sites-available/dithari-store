@@ -1,0 +1,70 @@
+# /etc/nginx/sites-available/dithari-store on the conf server, linked into sites-enabled
+# (docs/ops/README.md, step 3). It replaces the single "dithari.com *.dithari.com" block that the
+# store's DEPLOY.md gives: one block per store address, so a name nobody set up here (for example
+# a tunnel hostname pointed at port 8086 by mistake) gets a 404 instead of the store.
+#
+# The store itself is the dithari-store container on web-app-1 and web-app-2, port 3005, bound to
+# their WireGuard addresses (dithari-e-commerce-storefront, DEPLOY.md "Docker").
+#
+# Needs the three files in /etc/nginx/snippets/ from docs/ops/nginx/snippets/.
+# Region routing starts per address by swapping geo-off for geo-on (step 4).
+
+upstream dithari_store {
+    server 10.10.0.2:3005 max_fails=3 fail_timeout=10s;   # web-app-1
+    server 10.10.0.3:3005 max_fails=3 fail_timeout=10s;   # web-app-2
+}
+
+# Only the conf-server tunnel reaches port 8086: every block listens on 127.0.0.1, and Cloudflare
+# adds HTTPS. A name without a block of its own lands here.
+server {
+    listen 127.0.0.1:8086 default_server;
+    server_name _;
+    return 404;
+}
+
+# The UAE store. www.dithari.com is passed on as well: the store redirects it to dithari.com.
+server {
+    listen 127.0.0.1:8086;
+    server_name dithari.com www.dithari.com;
+
+    location / {
+        include /etc/nginx/snippets/dithari-store-proxy.conf;
+        include /etc/nginx/snippets/dithari-store-geo-off.conf;
+    }
+}
+
+# Saudi Arabia.
+server {
+    listen 127.0.0.1:8086;
+    server_name sa.dithari.com;
+
+    location / {
+        include /etc/nginx/snippets/dithari-store-proxy.conf;
+        include /etc/nginx/snippets/dithari-store-geo-off.conf;
+    }
+}
+
+# Azerbaijan.
+server {
+    listen 127.0.0.1:8086;
+    server_name az.dithari.com;
+
+    location / {
+        include /etc/nginx/snippets/dithari-store-proxy.conf;
+        include /etc/nginx/snippets/dithari-store-geo-off.conf;
+    }
+}
+
+# India.
+server {
+    listen 127.0.0.1:8086;
+    server_name in.dithari.com;
+
+    location / {
+        include /etc/nginx/snippets/dithari-store-proxy.conf;
+        include /etc/nginx/snippets/dithari-store-geo-off.conf;
+    }
+}
+
+# Bahrain, Qatar and Oman (bh., qa., om.dithari.com) are in the store's MARKETS too. Give one a
+# block like the ones above, and a tunnel hostname, only when that market opens.

@@ -8,11 +8,13 @@ import java.time.Instant;
 import java.util.UUID;
 
 /**
- * Append-only log of Quiqup webhook callbacks received by the STAGING test module.
+ * Log of Quiqup webhook callbacks.
  *
  * <p>Persisted (not in-memory) so callbacks are visible on the admin "Quiqup Testing"
- * page regardless of which app instance behind the load balancer received them. This
- * table is unrelated to any real order — it is a throwaway test audit trail.
+ * page regardless of which app instance behind the load balancer received them. It is also
+ * the record of why an order moved, since a verified delivery is applied to real orders. A
+ * delivery that did not verify keeps only a summary, and {@code WebhookEventRetentionJob} ages
+ * those out. Verified rows go only if {@code quiqup.webhook-event-retention-days} is set.
  */
 @Entity
 @Table(name = "quiqup_test_events", indexes = {

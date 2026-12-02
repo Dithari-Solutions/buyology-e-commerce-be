@@ -22,7 +22,9 @@ import java.time.format.DateTimeParseException;
 import java.util.Comparator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Short-TTL response cache + real Cache-Control for the public catalogue reads.
@@ -72,6 +74,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * double-buffered), the copy is abandoned past {@link #MAX_BODY_BYTES}, and the whole cache is
  * capped by {@link #MAX_TOTAL_BYTES} as well as {@link #MAX_ENTRIES}, evicting expired-then-oldest.
  *
+ * Simultaneous misses on one key coalesce behind a striped lock, and that wait is bounded
+ * ({@link #LOAD_WAIT_MILLIS}). A load runs the whole request chain, database reads included, so it was
+ * once a synchronized block: one stuck read parked every later request on its stripe, for good and
+ * beyond the reach of an interrupt. Hits take no lock at all, and a miss that outwaits the bound runs
+ * uncached and says so with {@code X-Catalogue-Cache: BYPASS}.
+ *
  * Only idempotent GETs on the public, user-independent catalogue paths are cached — the B2B
  * catalogue is excluded (matched on the DECODED path, so percent-encoding can't sneak past),
  * GPS-keyed requests (lat/lng query params, unique per caller) are passed through untouched,
@@ -85,6 +93,15 @@ public class CatalogueCacheFilter extends OncePerRequestFilter {
     private static final int MAX_BODY_BYTES = 768_000;
     private static final long MAX_TOTAL_BYTES = 48_000_000;
     private static final String CACHE_CONTROL_VALUE = "public, max-age=60, stale-while-revalidate=300";
+    /**
+     * How long a miss queues behind another load on its stripe before running uncached.
+     *
+     * <p>Above a normal cold load, or coalescing stops working on an ordinary day: /api/product has
+     * taken about 3.4s cold on a healthy JVM. Waiting costs a Tomcat thread but no database connection,
+     * because the chain has not started, so erring long is cheap. Past this the database is the problem,
+     * and requests that bypass are limited by the pool and its 5s connection timeout.
+     */
+    private static final long LOAD_WAIT_MILLIS = 5_000;
     /**
      * The JSON fields that make a body time-sensitive — see {@link #nextPriceChange(byte[])}.
      *
@@ -107,10 +124,20 @@ public class CatalogueCacheFilter extends OncePerRequestFilter {
     private record Entry(byte[] body, String contentType, long storedAt, long expiresAt,
                          long priceChangesAt) {}
 
-    private final Object[] loadLocks = java.util.stream.IntStream.range(0, 64).mapToObj(i -> new Object()).toArray();
+    private final ReentrantLock[] loadLocks = java.util.stream.IntStream.range(0, 64)
+            .mapToObj(i -> new ReentrantLock()).toArray(ReentrantLock[]::new);
+    private final long loadWaitMillis;
 
     private final Map<String, Entry> cache = new ConcurrentHashMap<>();
     private final AtomicLong totalBytes = new AtomicLong();
+
+    public CatalogueCacheFilter() {
+        this(LOAD_WAIT_MILLIS);
+    }
+
+    CatalogueCacheFilter(long loadWaitMillis) {
+        this.loadWaitMillis = loadWaitMillis;
+    }
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
@@ -138,31 +165,58 @@ public class CatalogueCacheFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
         String key = cacheKey(request);
+        // A hit needs nothing from anyone else, so it never queues behind a load on its stripe.
+        if (serveHit(response, key)) return;
+
         // Fixed-size locks coalesce simultaneous cold requests without an unbounded key/lock map.
-        synchronized (loadLocks[Math.floorMod(key.hashCode(), loadLocks.length)]) {
-            serveCached(request, response, filterChain, key);
+        ReentrantLock lock = loadLocks[Math.floorMod(key.hashCode(), loadLocks.length)];
+        if (!acquire(lock)) {
+            // Straight through: nothing is stored, and no cacheable header is stamped, because the
+            // sale boundary that bounds a stored body is never read on this path. The response keeps
+            // Spring Security's default no-store.
+            response.setHeader("X-Catalogue-Cache", "BYPASS");
+            filterChain.doFilter(request, response);
+            return;
+        }
+        try {
+            // A coalesced request finds the entry the load ahead of it just stored.
+            if (!serveHit(response, key)) loadAndStore(request, response, filterChain, key);
+        } finally {
+            lock.unlock();
         }
     }
 
-    private void serveCached(HttpServletRequest request, HttpServletResponse response,
-                             FilterChain filterChain, String key) throws ServletException, IOException {
-        long now = System.currentTimeMillis();
-
-        Entry hit = cache.get(key);
-        if (hit != null) {
-            if (now < hit.expiresAt()) {
-                response.setStatus(HttpServletResponse.SC_OK);
-                response.setContentType(hit.contentType());
-                response.setContentLength(hit.body().length);
-                response.setHeader("Cache-Control", cacheControlFor(hit, now));
-                response.setIntHeader("Age", (int) ((now - hit.storedAt()) / 1000));
-                response.setHeader("X-Catalogue-Cache", "HIT");
-                response.getOutputStream().write(hit.body());
-                return;
-            }
-            // Expired: reclaim on the read path too, not only under write pressure.
-            if (cache.remove(key, hit)) totalBytes.addAndGet(-hit.body().length);
+    private boolean acquire(ReentrantLock lock) {
+        try {
+            return lock.tryLock(loadWaitMillis, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
+    }
+
+    private boolean serveHit(HttpServletResponse response, String key) throws IOException {
+        Entry hit = cache.get(key);
+        if (hit == null) return false;
+        long now = System.currentTimeMillis();
+        if (now < hit.expiresAt()) {
+            response.setStatus(HttpServletResponse.SC_OK);
+            response.setContentType(hit.contentType());
+            response.setContentLength(hit.body().length);
+            response.setHeader("Cache-Control", cacheControlFor(hit, now));
+            response.setIntHeader("Age", (int) ((now - hit.storedAt()) / 1000));
+            response.setHeader("X-Catalogue-Cache", "HIT");
+            response.getOutputStream().write(hit.body());
+            return true;
+        }
+        // Expired: reclaim on the read path too, not only under write pressure.
+        if (cache.remove(key, hit)) totalBytes.addAndGet(-hit.body().length);
+        return false;
+    }
+
+    private void loadAndStore(HttpServletRequest request, HttpServletResponse response,
+                              FilterChain filterChain, String key) throws ServletException, IOException {
+        long now = System.currentTimeMillis();
 
         TeeResponse tee = new TeeResponse(response, MAX_BODY_BYTES);
         filterChain.doFilter(request, tee);

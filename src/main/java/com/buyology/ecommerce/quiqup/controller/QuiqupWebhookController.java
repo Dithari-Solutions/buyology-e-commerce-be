@@ -22,14 +22,15 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Receives Quiqup <b>staging</b> webhook callbacks and logs them for the admin testing page.
+ * Receives Quiqup webhook callbacks, records them for the admin Webhooks tab, and, with dispatch on,
+ * applies them to real orders. A cancelled event refunds the customer.
  *
  * <p>Security: this endpoint is excluded from JWT auth in SecurityConfig (Quiqup calls it
- * without a token) — it must be added to the permit-all list:
- * <pre>.requestMatchers("/api/quiqup/webhook").permitAll()</pre>
- *
- * <p>It only <b>logs</b> the event; it never mutates a real order. When the module is
- * disabled it is a no-op. Always returns 200 so Quiqup doesn't retry-storm.
+ * without a token), so the signature is all that authenticates a delivery. Only one that verified
+ * and is recent may reach an order, whatever the settings say. Anything else is kept as a hash, a
+ * size, a source and a time, and with dispatch on it is answered 401 so it shows as failed in
+ * Quiqup's delivery-logs and can be replayed from there. When the module is disabled this is a
+ * no-op.
  */
 @RestController
 @RequestMapping("/api/quiqup")
@@ -63,12 +64,20 @@ public class QuiqupWebhookController {
         // is lossless for well-formed UTF-8 but replaces any malformed byte with U+FFFD, which would
         // silently change the digest. Quiqup call re-serialisation the most common cause of a
         // signature mismatch, and this is the version of that mistake that is easiest to miss.
+        // Already bounded: WebhookBodyLimitFilter runs before this and hands on at most its cap.
         byte[] bodyBytes = request.getInputStream().readAllBytes();
         String raw = new String(bodyBytes, StandardCharsets.UTF_8);
 
+        // null = no secret configured, true = signature verified, false = it did not.
+        Boolean hmacValid = verifySignature(request, bodyBytes, raw);
+        Boolean tokenValid = verifySharedToken(request);
+        boolean verified = Boolean.TRUE.equals(hmacValid);
+
+        // Nothing unverified is parsed or kept: anyone can post here, so until the signature holds
+        // this is a body of unknown origin and all it earns is a line saying it arrived.
         String eventType = null;
         JsonNode root = null;
-        if (!raw.isBlank()) {
+        if (verified && !raw.isBlank()) {
             try {
                 root = objectMapper.readTree(raw);
                 for (String key : new String[]{"event", "event_type", "type", "status"}) {
@@ -79,16 +88,13 @@ public class QuiqupWebhookController {
             }
         }
 
-        // null = no secret configured, true = signature verified, false = it did not.
-        Boolean hmacValid = verifySignature(request, bodyBytes, raw);
-        Boolean tokenValid = verifySharedToken(request);
-
         try {
             QuiqupTestEvent event = new QuiqupTestEvent();
             event.setDirection("INBOUND_WEBHOOK");
             event.setEventType(eventType);
-            event.setPayload(root != null ? raw : safeJsonWrap(raw));
-            event.setHeaders(headersJson(request));
+            event.setPayload(!verified ? rejectedDelivery(request, bodyBytes)
+                    : root != null ? raw : safeJsonWrap(raw));
+            event.setHeaders(verified ? headersJson(request) : null);
             event.setHmacValid(hmacValid);
             event.setSourceIp(clientIp(request));
             eventRepository.save(event);
@@ -103,18 +109,22 @@ public class QuiqupWebhookController {
         // the one worth inspecting, and the admin Webhooks tab is where it is visible regardless of
         // which instance behind the load balancer received it. 401 rather than 200 so the rejection
         // also shows as a failure in Quiqup's delivery-logs and can be replayed from there.
-        // Enforcement means "accept only what verified", not "reject only what failed". hmacValid is
-        // null whenever verification could not run at all — no secret configured, or no signature
-        // header on the delivery — and the previous form tested Boolean.FALSE.equals(hmacValid),
-        // which is false for null. So switching enforcement on while the secret was missing accepted
-        // every forged event with a 200 while the config page reported enforcement as on: the one
-        // configuration where an operator is most certain they are protected.
+        // Acceptance means "only what verified", not "everything that did not fail". hmacValid is
+        // null whenever verification could not run at all, so testing for false lets a delivery
+        // through unchecked; and it must not hang on a setting either, because that setting shipped
+        // off, which applied every forged event. A verified delivery can still be a replay, so it
+        // also has to be recent.
         // Applying the event comes after storing and after the signature decision, never before
         // either: an unverified event must not be able to move a customer's order, and an event that
         // moved an order must be in the log that explains why it moved.
-        if (root != null && !(props.isWebhookRequireSignature() && !Boolean.TRUE.equals(hmacValid))) {
+        boolean accepted = verified && isRecent(request.getHeader(TIMESTAMP_HEADER));
+        if (root != null && accepted) {
             try {
                 deliveryStatusService.apply(root, eventType);
+            } catch (QuiqupDeliveryStatusService.PartnerCancelUnconfirmed e) {
+                // The one failure a retry can fix: Quiqup's own record has to catch up, or answer.
+                log.warn("[QUIQUP-WEBHOOK] event={} left for a retry: {}", eventType, e.getMessage());
+                return ResponseEntity.status(503).build();
             } catch (Exception e) {
                 // A delivery we could not apply is still a delivery Quiqup sent. Answering non-200
                 // would make them retry it, and a retry cannot fix a mapping bug — so this is
@@ -123,14 +133,36 @@ public class QuiqupWebhookController {
             }
         }
 
-        if (props.isWebhookRequireSignature() && !Boolean.TRUE.equals(hmacValid)) {
-            log.warn("[QUIQUP-WEBHOOK] rejected event={} — signature {} and "
-                    + "quiqup.webhook-require-signature is on", eventType,
-                    hmacValid == null ? "could not be verified" : "did not verify");
+        // With dispatch on, a 200 here would tell Quiqup a courier update landed when it was dropped.
+        // With dispatch off nothing was going to act on it, and a trial may just be watching.
+        if (!accepted && (props.isWebhookRequireSignature() || props.getDispatch().isEnabled())) {
+            log.warn("[QUIQUP-WEBHOOK] rejected event={} — {}", eventType,
+                    verified ? "its timestamp is outside quiqup.webhook-max-age-seconds"
+                    : hmacValid == null ? "signature could not be verified" : "signature did not verify");
             return ResponseEntity.status(401).build();
         }
 
         return ResponseEntity.ok().build();
+    }
+
+    /**
+     * What is kept of a delivery that did not verify, for the admin Webhooks tab: a hash identifies a
+     * repeat, and whether the signature headers arrived is the first thing to know about a real
+     * delivery that failed. The body and the other headers are the sender's text, so they stay out.
+     */
+    private String rejectedDelivery(HttpServletRequest request, byte[] body) {
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("rejected", true);
+        byte[] digest = sha256(body);
+        summary.put("sha256", digest == null ? null : toHex(digest));
+        summary.put("bytes", body.length);
+        summary.put("signaturePresent", request.getHeader(SIGNATURE_HEADER) != null);
+        summary.put("timestampPresent", request.getHeader(TIMESTAMP_HEADER) != null);
+        try {
+            return objectMapper.writeValueAsString(summary);
+        } catch (Exception e) {
+            return "{\"rejected\":true}";
+        }
     }
 
     /**
@@ -139,9 +171,9 @@ public class QuiqupWebhookController {
      * <p>Deliberately observe-only for now: the result is logged, and a mismatch does NOT reject the
      * delivery. Quiqup's custom-header behaviour is unverified (whether it survives their retries,
      * whether header case is preserved), and silently dropping real delivery events while we find
-     * that out would be worse than accepting an unauthenticated one into a log-only table that never
-     * touches an order. Turn this into a rejection once deliveries are observed carrying it
-     * reliably.
+     * that out would do harm for nothing: the signature is what lets an event reach an order, and
+     * this is checked beside it, never instead of it. Turn this into a rejection once deliveries are
+     * observed carrying it reliably.
      *
      * @return {@code null} when no token is configured, otherwise whether the header matched.
      */
@@ -241,21 +273,47 @@ public class QuiqupWebhookController {
     }
 
     /**
-     * How far the delivery's timestamp is from now, for the log only.
-     *
-     * <p>Recorded rather than enforced: a replay window is the right control once these events
-     * actually drive an order, but Quiqup retry delayed deliveries and no tolerance has been observed
-     * yet, so rejecting on age today would drop legitimate retries. The numbers here are what a
-     * sensible window gets chosen from.
+     * How far the delivery's timestamp is from now, for the log. The numbers here are what the window
+     * in {@link QuiqupProperties#getWebhookMaxAgeSeconds()} can be tightened from.
      */
     private String describeSkew(String timestamp) {
+        Long skew = skewSeconds(timestamp);
+        return skew == null ? "unparseable(" + timestamp + ")" : skew + "s";
+    }
+
+    /**
+     * Whether a verified delivery is recent enough to act on, which is what stops a captured delivery
+     * being replayed.
+     *
+     * <p>A timestamp that cannot be read is let through: the format is undocumented, the value is
+     * inside the signature so nobody without the secret can choose it, and a change at Quiqup must not
+     * stop every order moving. It is logged, because it also means replays are not being checked.
+     */
+    private boolean isRecent(String timestamp) {
+        long maxAge = props.getWebhookMaxAgeSeconds();
+        if (maxAge <= 0) return true;
+        Long skew = skewSeconds(timestamp);
+        if (skew == null) {
+            log.warn("[QUIQUP-WEBHOOK] could not read the timestamp '{}', so its age was not checked", timestamp);
+            return true;
+        }
+        return Math.abs(skew) <= maxAge;
+    }
+
+    /** Seconds from the delivery's timestamp to now, or null when it cannot be read. */
+    private static Long skewSeconds(String timestamp) {
+        String value = timestamp.trim();
+        long now = java.time.Instant.now().getEpochSecond();
         try {
-            long value = Long.parseLong(timestamp.trim());
+            long number = Long.parseLong(value);
             // Accept seconds or milliseconds — the format is not documented.
-            long epochSeconds = value > 100_000_000_000L ? value / 1000 : value;
-            return (java.time.Instant.now().getEpochSecond() - epochSeconds) + "s";
-        } catch (Exception e) {
-            return "unparseable(" + timestamp + ")";
+            return now - (number > 100_000_000_000L ? number / 1000 : number);
+        } catch (NumberFormatException notANumber) {
+            try {
+                return now - java.time.OffsetDateTime.parse(value).toEpochSecond();
+            } catch (java.time.format.DateTimeParseException notADate) {
+                return null;
+            }
         }
     }
 
@@ -440,10 +498,11 @@ public class QuiqupWebhookController {
         }
     }
 
+    /** Cut to the column's 64 characters: too long a header must not cost us the row. */
     private static String clientIp(HttpServletRequest request) {
         String xff = request.getHeader("X-Forwarded-For");
-        if (xff != null && !xff.isBlank()) return xff.split(",")[0].trim();
-        return request.getRemoteAddr();
+        String ip = xff != null && !xff.isBlank() ? xff.split(",")[0].trim() : request.getRemoteAddr();
+        return ip != null && ip.length() > 64 ? ip.substring(0, 64) : ip;
     }
 
     private static String toHex(byte[] bytes) {

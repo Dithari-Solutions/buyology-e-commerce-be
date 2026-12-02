@@ -20,11 +20,12 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class GoogleLoginValidationTest {
     private GoogleOAuthService service;
+    private RestTemplate http;
     private Map<String, Object> claims;
     private AuthCredentialRepository credentials;
     private UserRepository users;
     @BeforeEach void setup() {
-        RestTemplate http = mock(RestTemplate.class);
+        http = mock(RestTemplate.class);
         users = mock(UserRepository.class);
         credentials = mock(AuthCredentialRepository.class);
         service = new GoogleOAuthService(http, users, credentials, new ObjectMapper());
@@ -33,7 +34,7 @@ class GoogleLoginValidationTest {
         claims = new HashMap<>(Map.of("aud", "new-web-client", "iss", "https://accounts.google.com",
                 "exp", String.valueOf(System.currentTimeMillis() / 1000 + 300), "email_verified", "true",
                 "sub", "google-user", "email", "customer@example.com"));
-        when(http.getForEntity(anyString(), eq(Map.class))).thenReturn(ResponseEntity.ok(claims));
+        when(http.getForEntity(anyString(), eq(Map.class), any(Object[].class))).thenReturn(ResponseEntity.ok(claims));
         when(credentials.findByProviderAndProviderUserId("GOOGLE", "google-user")).thenReturn(Optional.empty());
         when(users.save(any())).thenAnswer(call -> { Users user = call.getArgument(0); user.setId(UUID.randomUUID()); return user; });
         when(credentials.save(any())).thenAnswer(call -> call.getArgument(0));
@@ -62,6 +63,10 @@ class GoogleLoginValidationTest {
         assertEquals("existing-access-token", existing.getAccessToken());
         assertEquals("existing-refresh-token", existing.getRefreshToken());
         verify(users, never()).save(any());
+    }
+    @Test void theTokenGoesAsAUriVariableAndNeverIntoTheUrl() {
+        service.processGoogleNativeIdToken("customer-id-token");
+        verify(http).getForEntity("https://oauth2.googleapis.com/tokeninfo?id_token={idToken}", Map.class, "customer-id-token");
     }
     @Test void rejectsOtherApplications() { claims.put("aud", "attacker"); reject(); }
     @Test void rejectsWrongIssuer() { claims.put("iss", "https://attacker.example"); reject(); }

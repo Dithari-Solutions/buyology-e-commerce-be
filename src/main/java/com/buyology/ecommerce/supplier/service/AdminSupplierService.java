@@ -93,7 +93,8 @@ public class AdminSupplierService {
                     app,
                     getDocumentUrl(app.getTradeLicenseKey()),
                     supplier != null ? supplier.getId() : null,
-                    supplier != null ? hasLocalPassword(supplier.getUserId()) : null);
+                    supplier != null ? hasLocalPassword(supplier.getUserId()) : null,
+                    supplier != null ? supplier.getUserId() : null);
         });
     }
 
@@ -108,7 +109,8 @@ public class AdminSupplierService {
                         app,
                         getDocumentUrl(app.getTradeLicenseKey()),
                         supplier != null ? supplier.getId() : null,
-                        supplier != null ? hasLocalPassword(supplier.getUserId()) : null),
+                        supplier != null ? hasLocalPassword(supplier.getUserId()) : null,
+                        supplier != null ? supplier.getUserId() : null),
                 "Application found");
     }
 
@@ -277,7 +279,24 @@ public class AdminSupplierService {
             s.setBusinessName(req.getBusinessName().trim());
         }
         if (req.getContactEmail() != null && !req.getContactEmail().isBlank()) {
-            s.setContactEmail(req.getContactEmail().trim());
+            String newEmail = req.getContactEmail().trim();
+            // The edit form sends every field, so an unchanged address is not a change at all.
+            if (!newEmail.equalsIgnoreCase(s.getContactEmail())) {
+                boolean heldByAnotherAccount = authCredentialRepository.findAllByEmailIgnoreCase(newEmail)
+                        .stream()
+                        .anyMatch(c -> !c.getUserId().equals(s.getUserId()));
+                if (heldByAnotherAccount) {
+                    return ApiResponse.failure(HttpStatus.CONFLICT,
+                            "This email address already belongs to another account.");
+                }
+                // A setup link in the old inbox must not stay live once the contact has moved.
+                // "Resend setup" issues a new one to the new address.
+                for (SupplierSetupToken open : setupTokenRepository.findBySupplierIdAndUsedFalse(s.getId())) {
+                    open.setUsed(true);
+                    setupTokenRepository.save(open);
+                }
+            }
+            s.setContactEmail(newEmail);
         }
         if (req.getContactPhone() != null && !req.getContactPhone().isBlank()) {
             s.setContactPhone(req.getContactPhone().trim());

@@ -34,7 +34,10 @@ class AvailablePaymentMethodsTest {
     AvailablePaymentMethodsTest() throws Exception {
         Constructor<?> ctor = PaymentService.class.getDeclaredConstructors()[0];
         dependencies = new Object[ctor.getParameterCount()];
-        for (int i = 0; i < dependencies.length; i++) dependencies[i] = mock(ctor.getParameterTypes()[i]);
+        for (int i = 0; i < dependencies.length; i++) {
+            Class<?> type = ctor.getParameterTypes()[i];
+            dependencies[i] = type == boolean.class ? Boolean.TRUE : mock(type);
+        }
         service = (PaymentService) ctor.newInstance(dependencies);
         provider.setSecretKey("test-secret"); provider.setPublicKey("test-public");
         provider.setHmacSecret("test-hmac"); provider.setBaseUrl("https://uae.paymob.com");
@@ -123,8 +126,12 @@ class AvailablePaymentMethodsTest {
                     assertEquals("AED", inv.getArgument(3)); assertEquals(txId.toString(), inv.getArgument(5));
                     ObjectNode billing = inv.getArgument(6);
                     assertEquals("+994501234567", billing.path("phone_number").asText());
+                    assertEquals("https://az.buyology.online/checked", inv.getArgument(10),
+                            "Paymob gets what the redirect policy allows, never the client's text as sent");
                     return new PaymobClient.IntentionResult("test-intention", "test-client-secret", 123456789L);
                 });
+        when(dependency(PaymentRedirectPolicy.class).resolve("https://az.buyology.online/payment/callback"))
+                .thenReturn("https://az.buyology.online/checked");
         var request = new InitiatePaymentRequest(); request.setAppOrderId(order.getId()); request.setCartId(order.getCartId());
         request.setMethodType(PaymentMethodType.CARD); request.setCurrency("AZN");
         request.setAmount(new BigDecimal("100")); // A client price cannot reduce the authoritative order total.

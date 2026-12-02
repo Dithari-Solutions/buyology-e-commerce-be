@@ -3,6 +3,7 @@ package com.buyology.ecommerce.support.service;
 import com.buyology.ecommerce.auth.domain.AuthCredentials;
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
 import com.buyology.ecommerce.common.service.EmailService;
+import com.buyology.ecommerce.common.utils.FileValidationUtils;
 import com.buyology.ecommerce.infrastructure.external.ContaboObjectService;
 import com.buyology.ecommerce.notification.service.PushNotificationService;
 import com.buyology.ecommerce.role.repository.UserRoleRepository;
@@ -364,25 +365,17 @@ public class SupportTicketService {
         for (MultipartFile image : images) {
             if (image == null || image.isEmpty()) continue;
             if (keys.size() >= MAX_IMAGES) break;
-            String filename = image.getOriginalFilename();
-            if (filename == null || filename.isBlank()) filename = "image";
-            // Keys are stored newline-delimited, so the client-supplied name must never carry one.
-            filename = filename.replaceAll("[\\r\\n]", "_");
-            String key = "support/" + UUID.randomUUID() + "/" + filename;
-            keys.add(contaboObjectService.uploadFile(key, image));
+            FileValidationUtils.CustomerImage checked = FileValidationUtils.inspectCustomerImage(image);
+            // Generated, never the client's: these keys are stored newline-joined, and a file name
+            // carrying a line feed would otherwise become a second key of the customer's choosing.
+            String key = "support/" + UUID.randomUUID() + "/image." + checked.extension();
+            keys.add(contaboObjectService.uploadFile(key, image, checked.contentType()));
         }
         return keys.isEmpty() ? null : String.join("\n", keys);
     }
 
     private SupportTicketResponse toResponse(SupportTicket ticket, boolean withMessages) {
-        List<String> imageUrls = new ArrayList<>();
-        if (ticket.getImageKeys() != null && !ticket.getImageKeys().isBlank()) {
-            for (String key : ticket.getImageKeys().split("\n")) {
-                if (key != null && !key.isBlank()) {
-                    imageUrls.add(contaboObjectService.getPresignedUrl(key.trim()));
-                }
-            }
-        }
+        List<String> imageUrls = contaboObjectService.getPresignedUrlsUnder("support/", ticket.getImageKeys());
         List<SupportMessageResponse> messages = null;
         if (withMessages) {
             messages = messageRepo.findByTicketIdOrderByCreatedAtAsc(ticket.getId()).stream()

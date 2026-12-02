@@ -47,12 +47,17 @@ public class CartCheckoutCleanupService {
      * back to ACTIVE (with a zero selected-total) when unticked rows survive.
      *
      * <p>Idempotent: a second call finds no selected rows to delete and changes nothing.
+     *
+     * <p>Runs inside the caller's transaction and takes the cart's row lock like every other cart
+     * write, because the shopper can be editing this basket at the same moment. A caller that holds
+     * the order must have taken this lock before it, see {@code CartRowLock}.
      */
     public void clearOrderedItems(UUID cartId) {
         if (cartId == null) {
             return;
         }
         cartRepo.findById(cartId).ifPresent(cart -> {
+            cartRepo.lockForEdit(cart);
             if (cart.getStatus() == Cart.CartStatus.ABANDONED) {
                 log.debug("[CART] Cart {} already abandoned. Skipping deletion.", cartId);
                 return;

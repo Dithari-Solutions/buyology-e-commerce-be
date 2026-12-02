@@ -1,7 +1,9 @@
 package com.buyology.ecommerce.auth.service;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Base64;
 import java.util.Optional;
 import java.security.SecureRandom;
 
@@ -17,6 +19,7 @@ import org.springframework.transaction.interceptor.TransactionAspectSupport;
 import com.buyology.ecommerce.auth.domain.AuthCredentials;
 import com.buyology.ecommerce.auth.domain.EmailOtp;
 import com.buyology.ecommerce.auth.domain.EmailOtp.OtpType;
+import com.buyology.ecommerce.auth.domain.RefreshToken;
 import com.buyology.ecommerce.auth.dto.AdminSignUpRequest;
 import com.buyology.ecommerce.auth.dto.ForgotPasswordRequest;
 import com.buyology.ecommerce.auth.dto.OtpVerifyRequest;
@@ -27,16 +30,19 @@ import com.buyology.ecommerce.auth.dto.SignUpRequest;
 import com.buyology.ecommerce.auth.repository.AuthCredentialRepository;
 import com.buyology.ecommerce.auth.repository.EmailOtpRepository;
 import com.buyology.ecommerce.auth.repository.RefreshTokenRepository;
+import com.buyology.ecommerce.role.PrivilegedAccounts;
 import com.buyology.ecommerce.role.repository.UserRoleRepository;
 import com.buyology.ecommerce.common.response.ApiResponse;
 import com.buyology.ecommerce.common.service.EmailService;
 import com.buyology.ecommerce.common.utils.EmailValidation;
 import com.buyology.ecommerce.common.utils.PasswordPolicy;
 import com.buyology.ecommerce.common.utils.PasswordUtils;
+import com.buyology.ecommerce.common.utils.SecurityUtils;
 import com.buyology.ecommerce.infrastructure.config.OtpProperties;
 import com.buyology.ecommerce.user.domain.Users;
 import com.buyology.ecommerce.user.repository.UserRepository;
 
+import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 
 @Service
@@ -44,6 +50,7 @@ public class AuthService {
 
     private static final Logger log = LoggerFactory.getLogger(AuthService.class);
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final String TOO_MANY_WRONG_CODES = "Too many incorrect codes. Please try again later.";
 
     private final TokenService tokenService;
     private final UserRepository userRepository;
@@ -57,11 +64,15 @@ public class AuthService {
     private final LoginAttemptService loginAttemptService;
     private final com.buyology.ecommerce.common.audit.AuditService auditService;
     private final MfaService mfaService;
+    private final OtpFailureService otpFailureService;
+    private final MfaExemptions mfaExemptions;
 
-    // Master switch for mandatory 2FA on privileged logins. Temporarily disabled
-    // (mfa.enabled=false) so API clients like n8n can obtain a token without an
-    // interactive TOTP step. Flip back to true to re-enable.
+    // Master switch for mandatory 2FA on privileged logins (MFA_ENABLED). It was switched off because
+    // the n8n workflow signs in with a privileged account and cannot type a code; MfaExemptions now
+    // covers such service accounts, so this can be on in production.
     private final boolean mfaEnabled;
+
+    private final boolean requireSignupNonce;
 
     public AuthService(
             TokenService tokenService,
@@ -76,7 +87,10 @@ public class AuthService {
             LoginAttemptService loginAttemptService,
             com.buyology.ecommerce.common.audit.AuditService auditService,
             MfaService mfaService,
-            @org.springframework.beans.factory.annotation.Value("${mfa.enabled:true}") boolean mfaEnabled) {
+            OtpFailureService otpFailureService,
+            MfaExemptions mfaExemptions,
+            @org.springframework.beans.factory.annotation.Value("${mfa.enabled:true}") boolean mfaEnabled,
+            @org.springframework.beans.factory.annotation.Value("${auth.signup.require-nonce:false}") boolean requireSignupNonce) {
         this.tokenService = tokenService;
         this.userRepository = userRepository;
         this.authCredentialRepository = authCredentialRepository;
@@ -89,7 +103,10 @@ public class AuthService {
         this.loginAttemptService = loginAttemptService;
         this.auditService = auditService;
         this.mfaService = mfaService;
+        this.otpFailureService = otpFailureService;
+        this.mfaExemptions = mfaExemptions;
         this.mfaEnabled = mfaEnabled;
+        this.requireSignupNonce = requireSignupNonce;
     }
 
     // ── Step 1: Initiate signup ───────────────────────────────────────────────
@@ -117,9 +134,15 @@ public class AuthService {
             return ApiResponse.failure(HttpStatus.CONFLICT, "An account with this email already exists");
         }
 
-        // Rate-limit: scoped to SIGNUP type only so a pending password-reset OTP isn't affected
+        if (otpFailureService.isBlocked(request.getEmail(), OtpType.SIGNUP)) {
+            return ApiResponse.failure(HttpStatus.TOO_MANY_REQUESTS, TOO_MANY_WRONG_CODES);
+        }
+
+        // Rate-limit: scoped to SIGNUP type only so a pending password-reset OTP isn't affected.
+        // Runs from the newest code whether or not it was used, or spending a code's guesses would
+        // free the next one at once.
         Optional<EmailOtp> existingOtp = emailOtpRepository
-                .findTopByEmailAndUsedFalseAndTypeOrderByCreatedAtDesc(request.getEmail(), OtpType.SIGNUP);
+                .findTopByEmailAndTypeOrderByCreatedAtDesc(request.getEmail(), OtpType.SIGNUP);
 
         if (existingOtp.isPresent()) {
             EmailOtp otp = existingOtp.get();
@@ -131,8 +154,12 @@ public class AuthService {
             }
         }
 
-        emailOtpRepository.invalidateAllForEmailAndType(request.getEmail(), OtpType.SIGNUP);
-
+        // No other pending signup for this address is touched. Replacing it, password hash included,
+        // let an attacker slip a row of their own under a real signup and have the target type in the
+        // newest code. Each client now finishes its own row, tied to it by the cookie below. An
+        // HttpOnly cookie rather than a response field, because cookie jars echo it unaided, so this
+        // needs no client release. The rest of the address's pending rows go when one is verified.
+        String signupNonce = newSignupNonce();
         String otpCode = String.format("%06d", SECURE_RANDOM.nextInt(1_000_000));
         EmailOtp newOtp = new EmailOtp();
         newOtp.setType(OtpType.SIGNUP);
@@ -140,6 +167,7 @@ public class AuthService {
         newOtp.setPasswordHash(PasswordUtils.hashPassword(request.getPassword()));
         newOtp.setPhoneNumber(normaliseSignupPhone(request.getPhoneNumber()));
         newOtp.setOtpCode(otpCode);
+        newOtp.setClientNonceHash(SecurityUtils.sha256Hex(signupNonce));
         newOtp.setExpiresAt(Instant.now().plus(otpProperties.getExpiryMinutes(), ChronoUnit.MINUTES));
         emailOtpRepository.save(newOtp);
 
@@ -152,8 +180,77 @@ public class AuthService {
                     "Could not deliver the verification email. Please try again later.");
         }
 
-        return ApiResponse.success("OTP sent to " + request.getEmail(),
-                "Verification code sent. Please check your inbox.");
+        return ResponseEntity.ok()
+                .header(HttpHeaders.SET_COOKIE, tokenService.buildSignupNonceCookieString(
+                        signupNonce, Duration.ofMinutes(otpProperties.getExpiryMinutes())))
+                .body(new ApiResponse<>(200, "Verification code sent. Please check your inbox.",
+                        "OTP sent to " + request.getEmail()));
+    }
+
+    private static String newSignupNonce() {
+        byte[] bytes = new byte[32];
+        SECURE_RANDOM.nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    /**
+     * The pending signup this request may finish.
+     *
+     * <p>The client's own row, when it holds the cookie from {@code /auth/signup}. With no cookie, the
+     * newest row, which is the transition path for a build whose cookie jar did not keep it, until
+     * {@code auth.signup.require-nonce} closes it. A row tied to another client is never the answer to a
+     * request that presented a cookie: that is the code being entered in the wrong place.
+     */
+    private Optional<EmailOtp> pendingSignupFor(String email, HttpServletRequest httpRequest) {
+        String nonce = signupNonceFrom(httpRequest);
+        if (nonce != null) {
+            Optional<EmailOtp> own = emailOtpRepository
+                    .findTopByEmailAndUsedFalseAndTypeAndClientNonceHashOrderByCreatedAtDesc(
+                            email, OtpType.SIGNUP, SecurityUtils.sha256Hex(nonce));
+            if (own.isPresent()) {
+                return own;
+            }
+        }
+        if (requireSignupNonce) {
+            return Optional.empty();
+        }
+        Optional<EmailOtp> newest = emailOtpRepository
+                .findTopByEmailAndUsedFalseAndTypeOrderByCreatedAtDesc(email, OtpType.SIGNUP);
+        if (nonce != null && newest.isPresent() && newest.get().getClientNonceHash() != null) {
+            return Optional.empty();
+        }
+        if (nonce == null) {
+            log.info("[AUTH] verify-otp arrived without the signup cookie");
+        }
+        return newest;
+    }
+
+    private static String signupNonceFrom(HttpServletRequest httpRequest) {
+        Cookie[] cookies = httpRequest.getCookies();
+        if (cookies == null) {
+            return null;
+        }
+        for (Cookie cookie : cookies) {
+            if (TokenService.SIGNUP_NONCE_COOKIE.equals(cookie.getName())) {
+                return cookie.getValue();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Spends one guess on a code before it is compared, or returns false when none are left.
+     *
+     * <p>Atomic because reading the count and writing it back let a parallel burst share one guess,
+     * and so spend far more than five.
+     */
+    private boolean claimGuess(EmailOtp otp) {
+        return emailOtpRepository.claimAttempt(otp.getId(), EmailOtp.MAX_ATTEMPTS) > 0;
+    }
+
+    /** What is left after the guess just claimed, which the entity loaded before the claim does not show. */
+    private static int guessesLeft(EmailOtp otp) {
+        return EmailOtp.MAX_ATTEMPTS - otp.getAttempts() - 1;
     }
 
     // ── Step 2: Verify OTP — create account, return tokens ───────────────────
@@ -170,8 +267,11 @@ public class AuthService {
             return ApiResponse.failure(HttpStatus.BAD_REQUEST, "OTP code is required");
         }
 
-        Optional<EmailOtp> otpRecord = emailOtpRepository
-                .findTopByEmailAndUsedFalseAndTypeOrderByCreatedAtDesc(request.getEmail(), OtpType.SIGNUP);
+        if (otpFailureService.isBlocked(request.getEmail(), OtpType.SIGNUP)) {
+            return ApiResponse.failure(HttpStatus.TOO_MANY_REQUESTS, TOO_MANY_WRONG_CODES);
+        }
+
+        Optional<EmailOtp> otpRecord = pendingSignupFor(request.getEmail(), httpRequest);
 
         if (otpRecord.isEmpty()) {
             return ApiResponse.failure(HttpStatus.BAD_REQUEST,
@@ -187,7 +287,7 @@ public class AuthService {
                     "OTP has expired. Please sign up again to receive a new code.");
         }
 
-        if (otp.isMaxAttemptsReached()) {
+        if (otp.isMaxAttemptsReached() || !claimGuess(otp)) {
             otp.setUsed(true);
             emailOtpRepository.save(otp);
             return ApiResponse.failure(HttpStatus.TOO_MANY_REQUESTS,
@@ -195,15 +295,21 @@ public class AuthService {
         }
 
         if (!otp.getOtpCode().equals(request.getOtpCode())) {
-            otp.setAttempts(otp.getAttempts() + 1);
-            emailOtpRepository.save(otp);
-            int remaining = 5 - otp.getAttempts();
+            otpFailureService.recordFailure(request.getEmail(), OtpType.SIGNUP);
             return ApiResponse.failure(HttpStatus.UNAUTHORIZED,
-                    "Invalid OTP. " + remaining + " attempt(s) remaining.");
+                    "Invalid OTP. " + guessesLeft(otp) + " attempt(s) remaining.");
         }
 
         otp.setUsed(true);
         emailOtpRepository.save(otp);
+
+        // Other clients can hold pending rows for this address, and a second LOCAL login would lock
+        // both accounts out of sign-in, so only the first to verify becomes an account.
+        if (!authCredentialRepository.findAllByEmailAndProvider(otp.getEmail(), "LOCAL").isEmpty()) {
+            return ApiResponse.failure(HttpStatus.CONFLICT, "An account with this email already exists");
+        }
+        emailOtpRepository.invalidateAllForEmailAndType(otp.getEmail(), OtpType.SIGNUP);
+        otpFailureService.clear(otp.getEmail(), OtpType.SIGNUP);
 
         Users newUser = new Users();
         newUser.setUserType(Users.UserType.CUSTOMER);
@@ -235,7 +341,7 @@ public class AuthService {
         // customer, valid 7 days from signup, excludes laptops — see WelcomePromoSeeder).
         // Best-effort/@Async — never blocks signup.
         emailService.sendPromoCodeEmail(otp.getEmail(), "WELCOME10",
-                "Welcome to Buyology! Here's 10% off — one-time use, valid for 7 days. Applies to everything except laptops.");
+                "Welcome to Dithari! Here's 10% off — one-time use, valid for 7 days. Applies to everything except laptops.");
 
         return buildSigninResponse(credentials, httpRequest);
     }
@@ -350,7 +456,7 @@ public class AuthService {
                     "OTP has expired. Please sign up again to receive a new code.");
         }
 
-        if (otp.isMaxAttemptsReached()) {
+        if (otp.isMaxAttemptsReached() || !claimGuess(otp)) {
             otp.setUsed(true);
             emailOtpRepository.save(otp);
             return ApiResponse.failure(HttpStatus.TOO_MANY_REQUESTS,
@@ -358,11 +464,8 @@ public class AuthService {
         }
 
         if (!otp.getOtpCode().equals(request.getOtpCode())) {
-            otp.setAttempts(otp.getAttempts() + 1);
-            emailOtpRepository.save(otp);
-            int remaining = 5 - otp.getAttempts();
             return ApiResponse.failure(HttpStatus.UNAUTHORIZED,
-                    "Invalid OTP. " + remaining + " attempt(s) remaining.");
+                    "Invalid OTP. " + guessesLeft(otp) + " attempt(s) remaining.");
         }
 
         otp.setUsed(true);
@@ -386,9 +489,22 @@ public class AuthService {
         credentials.setIsActive(true);
         authCredentialRepository.save(credentials);
 
+        // An ADMIN account with no role rows: the legacy, full-dashboard kind.
+        auditService.logSuccess(com.buyology.ecommerce.common.audit.AuditActions.ADMIN_CREATE,
+                com.buyology.ecommerce.common.audit.AuditActions.USERS, newUser.getId().toString(),
+                com.buyology.ecommerce.common.audit.AuditDetails.of(
+                        com.buyology.ecommerce.common.audit.AuditDetails.TO, Users.UserType.ADMIN.name()));
+
         emailService.sendRegistrationSuccessEmail(otp.getEmail());
 
-        return buildSigninResponse(credentials, httpRequest);
+        // No session for the new account. The caller is the signed-in superadmin who created it, so
+        // signing in here put the NEW admin's refresh cookie in the superadmin's browser (the next
+        // refresh swapped who they were), and minted a session nobody had authenticated for. With
+        // two-factor sign-in on it handed the superadmin the new admin's enrolment ticket as well.
+        // The new admin signs in at the dashboard with their own password and sets up their own
+        // authenticator there.
+        return ApiResponse.success(null,
+                "Admin account created. They can now sign in to the dashboard with their own password.");
     }
 
     // ── Signin ────────────────────────────────────────────────────────────────
@@ -486,11 +602,16 @@ public class AuthService {
             }
 
             // Suppliers must use /auth/supplier/signin; admin endpoint is non-supplier admins only.
-            boolean isSupplier = userRoleRepository.findRoleNamesByUserId(user.getId())
-                    .stream().anyMatch("SUPPLIER"::equalsIgnoreCase);
+            var adminRoleNames = userRoleRepository.findRoleNamesByUserId(user.getId());
+            boolean isSupplier = adminRoleNames.stream().anyMatch("SUPPLIER"::equalsIgnoreCase);
             if (isSupplier) {
                 return ApiResponse.failure(HttpStatus.FORBIDDEN,
                         "Supplier accounts must sign in via the supplier login.");
+            }
+            // Distributor team members are user-type ADMIN accounts too; theirs is the distributor login.
+            if (PrivilegedAccounts.isDistributorOnly(adminRoleNames)) {
+                return ApiResponse.failure(HttpStatus.FORBIDDEN,
+                        "Distributor accounts must sign in at the distributor dashboard.");
             }
 
             if ("SUSPENDED".equals(user.getStatus())) {
@@ -584,9 +705,14 @@ public class AuthService {
                     "If this email is registered, a reset code has been sent.");
         }
 
-        // Rate-limit: scoped to PASSWORD_RESET type only
+        if (otpFailureService.isBlocked(request.getEmail(), OtpType.PASSWORD_RESET)) {
+            return ApiResponse.failure(HttpStatus.TOO_MANY_REQUESTS, TOO_MANY_WRONG_CODES);
+        }
+
+        // Rate-limit: scoped to PASSWORD_RESET type only. Runs from the newest code whether or not it
+        // was used, or spending a code's guesses would free the next one at once.
         Optional<EmailOtp> existingOtp = emailOtpRepository
-                .findTopByEmailAndUsedFalseAndTypeOrderByCreatedAtDesc(request.getEmail(), OtpType.PASSWORD_RESET);
+                .findTopByEmailAndTypeOrderByCreatedAtDesc(request.getEmail(), OtpType.PASSWORD_RESET);
 
         if (existingOtp.isPresent()) {
             EmailOtp otp = existingOtp.get();
@@ -646,6 +772,10 @@ public class AuthService {
             return ApiResponse.failure(HttpStatus.BAD_REQUEST, "Passwords do not match");
         }
 
+        if (otpFailureService.isBlocked(request.getEmail(), OtpType.PASSWORD_RESET)) {
+            return ApiResponse.failure(HttpStatus.TOO_MANY_REQUESTS, TOO_MANY_WRONG_CODES);
+        }
+
         Optional<EmailOtp> otpRecord = emailOtpRepository
                 .findTopByEmailAndUsedFalseAndTypeOrderByCreatedAtDesc(request.getEmail(), OtpType.PASSWORD_RESET);
 
@@ -663,7 +793,7 @@ public class AuthService {
                     "Reset code has expired. Please request a new one.");
         }
 
-        if (otp.isMaxAttemptsReached()) {
+        if (otp.isMaxAttemptsReached() || !claimGuess(otp)) {
             otp.setUsed(true);
             emailOtpRepository.save(otp);
             return ApiResponse.failure(HttpStatus.TOO_MANY_REQUESTS,
@@ -671,11 +801,9 @@ public class AuthService {
         }
 
         if (!otp.getOtpCode().equals(request.getOtpCode())) {
-            otp.setAttempts(otp.getAttempts() + 1);
-            emailOtpRepository.save(otp);
-            int remaining = 5 - otp.getAttempts();
+            otpFailureService.recordFailure(request.getEmail(), OtpType.PASSWORD_RESET);
             return ApiResponse.failure(HttpStatus.UNAUTHORIZED,
-                    "Invalid code. " + remaining + " attempt(s) remaining.");
+                    "Invalid code. " + guessesLeft(otp) + " attempt(s) remaining.");
         }
 
         // OTP is valid — consume it immediately to prevent replay
@@ -695,11 +823,14 @@ public class AuthService {
 
         // Update the password
         credentials.setPasswordHash(PasswordUtils.hashPassword(request.getNewPassword()));
+        credentials.setTokenVersion(credentials.getTokenVersion() + 1);
         authCredentialRepository.save(credentials);
 
         // Revoke all active refresh tokens so every device must re-authenticate
-        int revoked = refreshTokenRepository.revokeAllActiveByAuthCredential(credentials, Instant.now());
+        int revoked = refreshTokenRepository.revokeSessions(
+                credentials, RefreshToken.RevokeReason.PASSWORD_RESET, Instant.now());
         log.info("Revoked {} active refresh token(s) for {} after password reset", revoked, request.getEmail());
+        otpFailureService.clear(request.getEmail(), OtpType.PASSWORD_RESET);
 
         return ApiResponse.success(null, "Password reset successfully. Please sign in with your new password.");
     }
@@ -725,32 +856,57 @@ public class AuthService {
 
         String audience = extractAudience(httpRequest);
 
-        // Privileged accounts (admins, suppliers) may only sign in from the dashboard.
-        // ADMIN userType OR any of the {SUPPLIER, ADMIN, SUPERADMIN, CUSTOMER_SUPPORT} roles.
+        // A dashboard session may only be started from a dashboard host. Every site on the CORS list can
+        // send X-Client-Type: dashboard with credentials, so the header alone proves nothing.
+        if ("dashboard".equals(audience) && httpRequest != null
+                && !tokenService.isDashboardOrigin(httpRequest.getHeader(HttpHeaders.ORIGIN))) {
+            return ApiResponse.failure(HttpStatus.FORBIDDEN,
+                    "Dashboard sessions are only available from the dashboard");
+        }
+        // The same for the distributor dashboard, against its own origins.
+        if ("distributor".equals(audience) && httpRequest != null
+                && !tokenService.isDistributorOrigin(httpRequest.getHeader(HttpHeaders.ORIGIN))) {
+            return ApiResponse.failure(HttpStatus.FORBIDDEN,
+                    "Distributor sessions are only available from the distributor dashboard");
+        }
+
+        // Privileged accounts (admins, suppliers) may only sign in from the dashboard; distributor team
+        // members only from the distributor dashboard, and nobody else from there.
         var userOpt = userRepository.findById(credentials.getUserId());
-        boolean isAdminUserType = userOpt.isPresent()
-                && userOpt.get().getUserType() == Users.UserType.ADMIN;
         var roleNames = userRoleRepository.findRoleNamesByUserId(credentials.getUserId());
-        boolean isPrivilegedRole = roleNames.stream().anyMatch(r ->
-                "SUPPLIER".equalsIgnoreCase(r)
-                        || "ADMIN".equalsIgnoreCase(r)
-                        || "SUPERADMIN".equalsIgnoreCase(r)
-                        || "CUSTOMER_SUPPORT".equalsIgnoreCase(r));
-        boolean privileged = isAdminUserType || isPrivilegedRole;
-        if (privileged && !"dashboard".equals(audience)) {
+        boolean privileged = PrivilegedAccounts.isPrivileged(
+                userOpt.map(Users::getUserType).orElse(null), roleNames);
+        boolean distributorOnly = PrivilegedAccounts.isDistributorOnly(roleNames);
+        if (distributorOnly && !"distributor".equals(audience)) {
+            return ApiResponse.failure(HttpStatus.FORBIDDEN,
+                    "This account may only sign in from the distributor dashboard");
+        }
+        if (!distributorOnly && "distributor".equals(audience)) {
+            return ApiResponse.failure(HttpStatus.FORBIDDEN,
+                    "This account cannot sign in to the distributor dashboard");
+        }
+        if (privileged && !distributorOnly && !"dashboard".equals(audience)) {
             return ApiResponse.failure(HttpStatus.FORBIDDEN,
                     "This account may only sign in from the admin dashboard");
         }
 
         // Mandatory 2FA for privileged accounts. Until the second factor is verified
         // we hand back a short-lived challenge ticket instead of a session.
-        // Skipped entirely when mfa.enabled=false (temporary, for n8n API access).
+        // Skipped entirely when mfa.enabled=false. A listed service account that also presents the
+        // exempt key (MfaExemptions) gets its session without a code, and every such sign-in is audited.
         if (mfaEnabled && privileged && !mfaSatisfied) {
-            SignInResponse challenge = mfaService.buildChallenge(credentials);
-            String message = Boolean.TRUE.equals(challenge.getMfaSetupRequired())
-                    ? "Two-factor authentication setup required"
-                    : "Two-factor authentication code required";
-            return ResponseEntity.ok(new ApiResponse<>(200, message, challenge));
+            if (mfaExemptions.isExempt(credentials, roleNames, httpRequest)) {
+                auditService.logSuccess(com.buyology.ecommerce.common.audit.AuditActions.MFA_EXEMPT_SIGNIN,
+                        com.buyology.ecommerce.common.audit.AuditActions.USERS, credentials.getUserId().toString());
+                log.info("[MFA] Exempt service account {} signed in without an authenticator code",
+                        credentials.getUserId());
+            } else {
+                SignInResponse challenge = mfaService.buildChallenge(credentials);
+                String message = Boolean.TRUE.equals(challenge.getMfaSetupRequired())
+                        ? "Two-factor authentication setup required"
+                        : "Two-factor authentication code required";
+                return ResponseEntity.ok(new ApiResponse<>(200, message, challenge));
+            }
         }
 
         userRepository.findById(credentials.getUserId()).ifPresent(user -> {
@@ -758,13 +914,16 @@ public class AuthService {
             userRepository.save(user);
         });
 
-        String accessToken = tokenService.generateAccessToken(credentials, audience);
         // The audience is stamped on the refresh token so a later rotation re-mints for the SAME
         // client. Without it, a refresh that omitted X-Client-Type downgraded an admin's token to
         // "web" — an audience JwtAuthenticationFilter refuses for privileged accounts — and the
         // dashboard signed them out on an ordinary page reload.
         var refreshToken = tokenService.generateRefreshToken(
                 credentials, extractDeviceInfo(httpRequest), audience);
+        // The access token names the session the refresh token starts, so what a device registers with
+        // it (its push token) can be removed when that session signs out, even after it has expired.
+        String accessToken = tokenService.generateAccessToken(credentials, audience,
+                refreshToken == null || refreshToken.token() == null ? null : refreshToken.token().getFamilyId());
         // Into the cookie slot belonging to THIS client. The dashboard has its own, so signing in to
         // the storefront in the same browser no longer overwrites an admin's dashboard session.
         String cookieHeader = tokenService.buildRefreshTokenCookieString(refreshToken.rawValue(), audience);
@@ -782,7 +941,7 @@ public class AuthService {
         if (header == null || header.isBlank()) return "web";
         String normalized = header.trim().toLowerCase();
         return switch (normalized) {
-            case "dashboard", "web", "mobile" -> normalized;
+            case "dashboard", "distributor", "web", "mobile" -> normalized;
             default -> "web";
         };
     }
