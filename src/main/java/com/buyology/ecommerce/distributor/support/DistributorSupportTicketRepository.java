@@ -10,7 +10,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
-public interface SupportTicketRepository extends JpaRepository<SupportTicket, UUID> {
+public interface DistributorSupportTicketRepository extends JpaRepository<SupportTicket, UUID> {
 
     Optional<SupportTicket> findByNumber(String number);
 

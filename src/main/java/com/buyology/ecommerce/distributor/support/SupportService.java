@@ -79,7 +79,7 @@ public class SupportService {
     static final Pattern LINK_ID = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$");
     private static final Set<String> LINK_KINDS = Set.of("order", "invoice", "shipment", "payment", "agreement");
 
-    private final SupportTicketRepository tickets;
+    private final DistributorSupportTicketRepository tickets;
     private final SupportMessageRepository messages;
     private final SupportEventRepository events;
     private final ProgrammeFileService files;
@@ -103,7 +103,7 @@ public class SupportService {
     private final Clock clock;
 
     @Autowired
-    public SupportService(SupportTicketRepository tickets, SupportMessageRepository messages, SupportEventRepository events,
+    public SupportService(DistributorSupportTicketRepository tickets, SupportMessageRepository messages, SupportEventRepository events,
                           ProgrammeFileService files, DistributorOrderRepository orders, DistributorInvoiceRepository invoices,
                           DistributorShipmentRepository shipments, DistributorBankTransferRepository transfers,
                           DistributorPaymentIntentRepository intents, AgreementRepository agreements,
@@ -115,7 +115,7 @@ public class SupportService {
                 userRoles, rolePermissions, companies, numbers, props, mailer, notices, audit, staff, Clock.systemUTC());
     }
 
-    SupportService(SupportTicketRepository tickets, SupportMessageRepository messages, SupportEventRepository events,
+    SupportService(DistributorSupportTicketRepository tickets, SupportMessageRepository messages, SupportEventRepository events,
                    ProgrammeFileService files, DistributorOrderRepository orders, DistributorInvoiceRepository invoices,
                    DistributorShipmentRepository shipments, DistributorBankTransferRepository transfers,
                    DistributorPaymentIntentRepository intents, AgreementRepository agreements,

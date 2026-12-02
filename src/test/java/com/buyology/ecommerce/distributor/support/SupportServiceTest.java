@@ -55,7 +55,7 @@ class SupportServiceTest {
     static final DistributorPrincipal LOGISTICS = new DistributorPrincipal(UUID.randomUUID(), UUID.randomUUID(), COMPANY,
             Role.LOGISTICS, "Rami", null);
 
-    final SupportTicketRepository tickets = mock(SupportTicketRepository.class);
+    final DistributorSupportTicketRepository tickets = mock(DistributorSupportTicketRepository.class);
     final SupportMessageRepository messages = mock(SupportMessageRepository.class);
     final DistributorOrderRepository orders = mock(DistributorOrderRepository.class);
     final DistributorMemberRepository members = mock(DistributorMemberRepository.class);

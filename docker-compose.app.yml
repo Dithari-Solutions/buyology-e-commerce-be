@@ -139,6 +139,10 @@ services:
       # ── App config ──
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS}
       WEB_BASE_URL: ${WEB_BASE_URL}
+      # This API's public address, for links that must outlive a presigned URL: the image links in a
+      # store's product export and distributor payment proofs. Never passed before, so production used
+      # the jar's default; api.dithari.com since buyology.online stopped resolving (2026-12-02).
+      API_BASE_URL: ${API_BASE_URL:-https://api.dithari.com}
       # The company line in email footers. Unset = "Dithari · United Arab Emirates", as today. The default
       # is Dithari here, not blank, because the deploy used to pass Dithari for an unset variable.
       LEGAL_NAME: ${LEGAL_NAME:-Dithari}
