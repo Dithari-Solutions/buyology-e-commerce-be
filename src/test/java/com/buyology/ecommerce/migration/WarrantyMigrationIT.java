@@ -16,6 +16,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -187,7 +188,11 @@ class WarrantyMigrationIT {
     }
 
     @Test
-    void hibernateValidatesTheNewEntitiesAgainstTheMigratedSchema() {
+    void hibernateValidatesTheNewEntitiesAgainstTheMigratedSchema() throws Exception {
+        // The entities follow the latest schema, so first apply the later migrations that change these two
+        // tables (V97: warranty_cards.sold_by). Run here rather than through Flyway: Flyway's target stays at
+        // 69 for the tests above, and V70-V96 need tables this database does not have. Both are idempotent.
+        applyLaterWarrantyMigrations();
         StandardServiceRegistry registry = new StandardServiceRegistryBuilder()
                 .applySetting(AvailableSettings.JAKARTA_JDBC_URL, postgres.getJdbcUrl())
                 .applySetting(AvailableSettings.JAKARTA_JDBC_USER, postgres.getUsername())
@@ -203,6 +208,20 @@ class WarrantyMigrationIT {
                     .close());
         } finally {
             StandardServiceRegistryBuilder.destroy(registry);
+        }
+    }
+
+    /** The migrations after V69 that touch warranty_cards or warranty_presets, in order. */
+    private static void applyLaterWarrantyMigrations() throws Exception {
+        for (String name : List.of("V97__warranty_card_sold_by.sql")) {
+            String sql;
+            try (var in = WarrantyMigrationIT.class.getResourceAsStream("/db/migration/" + name)) {
+                assertNotNull(in, name);
+                sql = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            try (Connection c = connect(); Statement s = c.createStatement()) {
+                s.execute(sql);
+            }
         }
     }
 
