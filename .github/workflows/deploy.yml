@@ -62,6 +62,12 @@ jobs:
           TESTCONTAINERS_RYUK_DISABLED: "true"
         run: ./mvnw -B test -Dtest='*Test,*IT' -DfailIfNoTests=false
 
+      # Job logs open only for people signed in with access to this repository; annotations show on
+      # the run's Summary page. On a test failure this names each failing test there, with its reason.
+      - name: List failing tests
+        if: failure()
+        run: python3 .github/scripts/failing_tests.py target/surefire-reports
+
   # ── Job 1: Build JAR, build & push Docker image (once) ─────────────────────
   build-and-push:
     needs: test
