@@ -1,0 +1,497 @@
+name: Server settings file (one-off migration)
+
+# ONE-OFF. Writes the backend's settings file on both web servers from the GitHub secrets and variables
+# the deploy used to pass over SSH, so the file holds exactly what production runs with today. A GitHub
+# secret cannot be read back by anyone, so this workflow is how those values reach the servers.
+# docs/ops/server-env.md has the whole procedure. Delete this workflow once it is done.
+#
+# It writes the file and nothing else: no container is restarted, nothing is pulled. The deploy starts
+# reading the file once its new version (the one with SERVER_ENV_FILE) is on main and runs.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type write to write the settings file on both web servers
+        required: true
+        type: string
+      overwrite:
+        description: Replace a settings file that is already there
+        required: false
+        type: boolean
+        default: false
+
+env:
+  DEPLOY_PATH: /opt/buyology-ecommerce-be
+  # The same path as in deploy.yml (a test checks).
+  SERVER_ENV_FILE: /opt/buyology-ecommerce-be/secrets/backend.env
+
+permissions:
+  contents: read
+
+# The deploy's own group, so this never runs while a deploy reads the file it writes. GitHub keeps one
+# waiting run per group: a deploy already waiting when this is queued is cancelled before it starts.
+concurrency:
+  group: production-deploy-main
+  cancel-in-progress: false
+
+jobs:
+
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      date: ${{ steps.stamp.outputs.date }}
+    steps:
+      # Through env, never pasted into the script: an input is text anyone who can run this may type.
+      - name: Check the confirmation and the branch
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$CONFIRM" != "write" ]; then
+            echo "::error::Type write in the confirm box to run this. Nothing was written."
+            exit 1
+          fi
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::Run this from main, like the deploy. Nothing was written."
+            exit 1
+          fi
+
+      # One date for both servers, so both files, and their fingerprints, come out identical.
+      - name: Date for the file header
+        id: stamp
+        run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+  write:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # The deploy's matrix: one server at a time, and a failure on web-app-1 never reaches web-app-2.
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        include:
+          - name: web-app-1
+            host_secret: VPS_HOST_1
+            fingerprint_secret: VPS_HOST_1_FINGERPRINT
+            wg_bind: "10.10.0.2"
+          - name: web-app-2
+            host_secret: VPS_HOST_2
+            fingerprint_secret: VPS_HOST_2_FINGERPRINT
+            wg_bind: "10.10.0.3"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # The template gives the list of keys and their order. scp keeps its folder, as in the deploy:
+      # it lands at incoming/deploy/backend.env.example.
+      - name: Copy the settings template to ${{ matrix.name }}
+        uses: appleboy/scp-action@917f8b81dfc1ccd331fef9e2d61bdc6c8be94634 # v0.1.7
+        with:
+          host: ${{ secrets[matrix.host_secret] }}
+          fingerprint: ${{ secrets[matrix.fingerprint_secret] }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          source: deploy/backend.env.example
+          target: ${{ env.DEPLOY_PATH }}/incoming
+
+      - name: Write the settings file on ${{ matrix.name }}
+        uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262 # v1.0.3
+        # Moved here unchanged from deploy.yml's "Deploy via SSH" step: the same names, the same secrets and
+        # variables, the same defaults. So the file gets exactly what the containers were given.
+        env:
+          # ── Datastores (credentials only — hosts/db-name are baked into the compose) ──
+          DB_USERNAME: ${{ secrets.DB_USERNAME }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+          RABBITMQ_USERNAME: ${{ secrets.RABBITMQ_USERNAME }}
+          RABBITMQ_PASSWORD: ${{ secrets.RABBITMQ_PASSWORD }}
+          # ── Schema / first-boot (repo VARIABLES, flip for empty-DB bootstrap) ──
+          HIBERNATE_DDL_AUTO: ${{ vars.HIBERNATE_DDL_AUTO || 'validate' }}
+          MFA_ENABLED: ${{ vars.MFA_ENABLED || 'false' }}
+          BOOTSTRAP_ADMIN_EMAIL: ${{ secrets.BOOTSTRAP_ADMIN_EMAIL }}
+          BOOTSTRAP_ADMIN_PASSWORD: ${{ secrets.BOOTSTRAP_ADMIN_PASSWORD }}
+          # ── Security ──
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          # Session lifetime. An admin entering products works for hours and every access-token
+          # expiry is a chance for the session to end instead of renew, so the access window is
+          # wide on purpose; the refresh window is what "stay signed in" actually means.
+          JWT_ACCESS_TOKEN_MINUTES: ${{ vars.JWT_ACCESS_TOKEN_MINUTES || '60' }}
+          JWT_REFRESH_TOKEN_DAYS: ${{ vars.JWT_REFRESH_TOKEN_DAYS || '30' }}
+          # Seconds a just-rotated refresh token is still honoured, so a client racing itself or
+          # retrying on a slow connection is not mistaken for a replay. 0 = strict single use.
+          JWT_REFRESH_REUSE_GRACE_SECONDS: ${{ vars.JWT_REFRESH_REUSE_GRACE_SECONDS || '120' }}
+          # Days one sign-in can last, however often it refreshes. 0 = no limit.
+          JWT_REFRESH_MAX_SESSION_DAYS: ${{ vars.JWT_REFRESH_MAX_SESSION_DAYS || '365' }}
+          # The exact dashboard hosts a staff session may be signed in, refreshed and signed out from,
+          # comma-separated. Empty = dashboard/admin/supplier.buyology.online and dashboard.dithari.com.
+          DASHBOARD_ALLOWED_ORIGINS: ${{ vars.DASHBOARD_ALLOWED_ORIGINS }}
+          # Hours one dashboard sign-in can last, however often it refreshes. 0 = no limit.
+          DASHBOARD_SESSION_MAX_HOURS: ${{ vars.DASHBOARD_SESSION_MAX_HOURS || '12' }}
+          # 'true' refuses verify-otp without the signup cookie. See application-prod.properties.
+          AUTH_SIGNUP_REQUIRE_NONCE: ${{ vars.AUTH_SIGNUP_REQUIRE_NONCE || 'false' }}
+          # 'true' limits staff on system roles to their role's permissions. Check roles first.
+          RBAC_STRICT_PERMISSIONS: ${{ vars.RBAC_STRICT_PERMISSIONS || 'false' }}
+          # AES key for the stored authenticator secrets (>= 32 chars, not JWT_SECRET). Required once
+          # MFA_ENABLED is 'true': the preflight below stops the deploy without it.
+          MFA_SECRET_ENCRYPTION_KEY: ${{ secrets.MFA_SECRET_ENCRYPTION_KEY }}
+          # Service accounts (the n8n one) that sign in without the authenticator code, comma-separated,
+          # when the sign-in also carries the header X-MFA-Exempt-Key: <MFA_EXEMPT_KEY>. Never a
+          # SUPERADMIN. Either one empty = nobody is exempt.
+          MFA_EXEMPT_EMAILS: ${{ vars.MFA_EXEMPT_EMAILS }}
+          MFA_EXEMPT_KEY: ${{ secrets.MFA_EXEMPT_KEY }}
+          # ── App config ──
+          CORS_ALLOWED_ORIGINS: ${{ secrets.CORS_ALLOWED_ORIGINS }}
+          WEB_BASE_URL: ${{ secrets.WEB_BASE_URL }}
+          # The company line in email footers: repository variables (public text, not secrets). Unset =
+          # "Dithari · United Arab Emirates", what the footers show today.
+          LEGAL_NAME: ${{ vars.LEGAL_NAME || 'Dithari' }}
+          LEGAL_ADDRESS: ${{ vars.LEGAL_ADDRESS }}
+          # 'false' stops stamping the logo on newly uploaded product photos. WATERMARK_LOGO (classpath: or
+          # file:) replaces the Dithari stamp shipped in the jar; empty = that stamp.
+          WATERMARK_ENABLED: ${{ vars.WATERMARK_ENABLED || 'true' }}
+          WATERMARK_LOGO: ${{ vars.WATERMARK_LOGO }}
+          RATE_LIMIT_BYPASS_KEY: ${{ secrets.RATE_LIMIT_BYPASS_KEY }}
+          TRUST_FORWARDED_HEADERS: ${{ vars.TRUST_FORWARDED_HEADERS || 'false' }}
+          # The proxies' own addresses or CIDRs (the conf server's WireGuard IP). With TRUST_FORWARDED_HEADERS
+          # on, forwarded headers are believed only from these. Empty = from any peer.
+          TRUSTED_PROXIES: ${{ vars.TRUSTED_PROXIES }}
+          # A header the proxy SETS to the client address (CF-Connecting-IP or X-Real-IP). Empty = X-Forwarded-For,
+          # read from the right.
+          CLIENT_IP_HEADER: ${{ vars.CLIENT_IP_HEADER }}
+          # Per-minute cap for one admin on /api/admin/** (0 = built-in 300).
+          ADMIN_RATE_LIMIT_PER_MINUTE: ${{ vars.ADMIN_RATE_LIMIT_PER_MINUTE || '0' }}
+          # Platform-wide budgets while TRUST_FORWARDED_HEADERS is false (every tier but ADMIN is
+          # keyed on the proxy IP). 0 = built-in ceiling. Raise AUTH_REFRESH during an incident —
+          # a throttled refresh is indistinguishable from a dead session on the client, so it
+          # presents as people being signed out.
+          AUTH_REFRESH_RATE_LIMIT_PER_MINUTE: ${{ vars.AUTH_REFRESH_RATE_LIMIT_PER_MINUTE || '0' }}
+          PUBLIC_RATE_LIMIT_PER_MINUTE: ${{ vars.PUBLIC_RATE_LIMIT_PER_MINUTE || '0' }}
+          # Holding a JDBC connection for the whole request is what open-session-in-view does, and
+          # turning it off 500s every endpoint that reads a lazy association while building its
+          # response. Overridable here so that is a restart and not a deploy — which is the whole
+          # point, and was not true the day it was needed.
+          SPRING_JPA_OPEN_IN_VIEW: ${{ vars.SPRING_JPA_OPEN_IN_VIEW || 'true' }}
+          # ── Cash on delivery ──
+          # Empty COD_COUNTRIES means EVERY market and COD_MAX_ORDER_AED 0 means NO ceiling, so
+          # set both before COD_ENABLED, not after.
+          COD_ENABLED: ${{ vars.COD_ENABLED || 'false' }}
+          COD_COUNTRIES: ${{ vars.COD_COUNTRIES || '' }}
+          COD_MAX_ORDER_AED: ${{ vars.COD_MAX_ORDER_AED || '0' }}
+          # ── Cart-first payment ──
+          # Set false once a full release has logged no "[PAYMENT] Cart-first payment" line.
+          PAYMENTS_CART_FIRST_ENABLED: ${{ vars.PAYMENTS_CART_FIRST_ENABLED || 'true' }}
+          # ── Promo codes ──
+          # Blank compares raw numbers in any currency. Check live codes before setting it.
+          PROMO_AMOUNT_CURRENCY: ${{ vars.PROMO_AMOUNT_CURRENCY || '' }}
+          # ── Stock ──
+          # The LEGACY products.stock_quantity guard. Leave false — that column has drifted since V12
+          # and enforcing it refuses checkout on well-selling products. products.available_quantity
+          # (V55) is what limits orders now, and needs no flag: null means not tracked.
+          ENFORCE_PRODUCT_STOCK: ${{ vars.ENFORCE_PRODUCT_STOCK || 'false' }}
+          CATALOG_FIRST_CATEGORY: ${{ vars.CATALOG_FIRST_CATEGORY || 'Laptop' }}
+          # ── VAT ──
+          # Catalogue prices INCLUDE this. Nothing is added at checkout — the rate is only used to work
+          # out how much of a total already IS tax, for the "VAT 5% included" line and the invoice.
+          #
+          # Do NOT set it to 0 to avoid double-charging: nothing is charged twice, and 0 instead removes
+          # the VAT figure from every cart, checkout and invoice and stops orders recording the rate they
+          # were taxed at. (This comment used to advise the opposite — that belonged to the version that
+          # added the tax on top of the price.)
+          VAT_RATE_PERCENT: ${{ vars.VAT_RATE_PERCENT || '5' }}
+          VAT_COUNTRIES: ${{ vars.VAT_COUNTRIES || '' }}
+          # ── Email ──
+          SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
+          SENDGRID_FROM_EMAIL: ${{ secrets.SENDGRID_FROM_EMAIL }}
+          # ── OAuth ──
+          GOOGLE_ALLOWED_AUDIENCES: ${{ secrets.GOOGLE_LOGIN_V2_CLIENT_ID }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REDIRECT_URI: ${{ secrets.GOOGLE_REDIRECT_URI }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_LOGIN_USE_V2 == 'true' && secrets.APPLE_LOGIN_V2_TEAM_ID || (vars.APPLE_LOGIN_USE_V2 != 'true' && secrets.APPLE_TEAM_ID) || '' }}
+          APPLE_CLIENT_ID: ${{ vars.APPLE_LOGIN_USE_V2 == 'true' && secrets.APPLE_LOGIN_V2_CLIENT_ID || (vars.APPLE_LOGIN_USE_V2 != 'true' && secrets.APPLE_CLIENT_ID) || '' }}
+          APPLE_IOS_CLIENT_ID: ${{ secrets.APPLE_IOS_CLIENT_ID }}
+          APPLE_KEY_ID: ${{ vars.APPLE_LOGIN_USE_V2 == 'true' && secrets.APPLE_LOGIN_V2_KEY_ID || (vars.APPLE_LOGIN_USE_V2 != 'true' && secrets.APPLE_KEY_ID) || '' }}
+          APPLE_PRIVATE_KEY: ${{ vars.APPLE_LOGIN_USE_V2 == 'true' && secrets.APPLE_LOGIN_V2_PRIVATE_KEY || (vars.APPLE_LOGIN_USE_V2 != 'true' && secrets.APPLE_PRIVATE_KEY) || '' }}
+          APPLE_REDIRECT_URI: ${{ vars.APPLE_LOGIN_USE_V2 == 'true' && secrets.APPLE_LOGIN_V2_REDIRECT_URI || (vars.APPLE_LOGIN_USE_V2 != 'true' && secrets.APPLE_REDIRECT_URI) || '' }}
+          # ── Paymob ──
+          PAYMOB_API_KEY: ${{ secrets.PAYMOB_API_KEY }}
+          PAYMOB_SECRET_KEY: ${{ secrets.PAYMOB_SECRET_KEY }}
+          PAYMOB_PUBLIC_KEY: ${{ secrets.PAYMOB_PUBLIC_KEY }}
+          PAYMOB_HMAC_SECRET: ${{ secrets.PAYMOB_HMAC_SECRET }}
+          PAYMOB_NOTIFICATION_URL: ${{ secrets.PAYMOB_NOTIFICATION_URL }}
+          PAYMOB_REDIRECTION_URL: ${{ secrets.PAYMOB_REDIRECTION_URL }}
+          PAYMOB_CARD_INTEGRATION_ID: ${{ secrets.PAYMOB_CARD_INTEGRATION_ID }}
+          PAYMOB_CARD_IFRAME_ID: ${{ secrets.PAYMOB_CARD_IFRAME_ID }}
+          PAYMOB_TABBY_INTEGRATION_ID: ${{ secrets.PAYMOB_TABBY_INTEGRATION_ID }}
+          PAYMOB_TAMARA_INTEGRATION_ID: ${{ secrets.PAYMOB_TAMARA_INTEGRATION_ID }}
+          # Repo VARIABLES. Strict stays false until stored payloads confirm both of its clauses.
+          PAYMOB_STRICT_PAID_CHECK: ${{ vars.PAYMOB_STRICT_PAID_CHECK || 'false' }}
+          PAYMOB_OWNER_ID: ${{ vars.PAYMOB_OWNER_ID }}
+          # ── Public webhooks (Paymob and Quiqup) ──
+          WEBHOOK_MAX_BODY_BYTES: ${{ vars.WEBHOOK_MAX_BODY_BYTES || '65536' }}
+          WEBHOOK_REJECTED_RETENTION_DAYS: ${{ vars.WEBHOOK_REJECTED_RETENTION_DAYS || '30' }}
+          # ── Quiqup (STAGING delivery test module; inert unless QUIQUP_ENABLED=true) ──
+          QUIQUP_ENABLED: ${{ vars.QUIQUP_ENABLED || 'false' }}
+          QUIQUP_BASE_URL: ${{ vars.QUIQUP_BASE_URL }}
+          QUIQUP_AUTH_MODE: ${{ vars.QUIQUP_AUTH_MODE }}
+          QUIQUP_API_KEY: ${{ secrets.QUIQUP_API_KEY }}
+          QUIQUP_API_KEY_HEADER: ${{ vars.QUIQUP_API_KEY_HEADER }}
+          QUIQUP_API_KEY_PREFIX: ${{ vars.QUIQUP_API_KEY_PREFIX }}
+          QUIQUP_ACCOUNT_ID: ${{ secrets.QUIQUP_ACCOUNT_ID }}
+          QUIQUP_WEBHOOK_SECRET: ${{ secrets.QUIQUP_WEBHOOK_SECRET }}
+          QUIQUP_WEBHOOK_REQUIRE_SIGNATURE: ${{ vars.QUIQUP_WEBHOOK_REQUIRE_SIGNATURE || 'false' }}
+          QUIQUP_WEBHOOK_MAX_AGE_SECONDS: ${{ vars.QUIQUP_WEBHOOK_MAX_AGE_SECONDS || '259200' }}
+          QUIQUP_WEBHOOK_EVENT_RETENTION_DAYS: ${{ vars.QUIQUP_WEBHOOK_EVENT_RETENTION_DAYS || '0' }}
+          QUIQUP_WEBHOOK_TOKEN: ${{ secrets.QUIQUP_WEBHOOK_TOKEN }}
+          QUIQUP_WEBHOOK_TOKEN_HEADER: ${{ vars.QUIQUP_WEBHOOK_TOKEN_HEADER }}
+          QUIQUP_ALLOW_PRODUCTION_WRITES: ${{ vars.QUIQUP_ALLOW_PRODUCTION_WRITES || 'false' }}
+          QUIQUP_TIMEOUT_MS: ${{ vars.QUIQUP_TIMEOUT_MS || '20000' }}
+          QUIQUP_CONNECT_TIMEOUT_MS: ${{ vars.QUIQUP_CONNECT_TIMEOUT_MS || '5000' }}
+          # ── Quiqup automatic dispatch. A repo VARIABLE, and separate from QUIQUP_ENABLED:
+          # this is the switch that sends paid customer orders to a real courier unattended. ──
+          QUIQUP_DISPATCH_ENABLED: ${{ vars.QUIQUP_DISPATCH_ENABLED || 'false' }}
+          QUIQUP_DISPATCH_KIND: ${{ vars.QUIQUP_DISPATCH_KIND || 'partner_next_day' }}
+          QUIQUP_DISPATCH_AUTO_READY: ${{ vars.QUIQUP_DISPATCH_AUTO_READY || 'false' }}
+          # Summon the courier when the order moves to PACKAGING (on by default).
+          QUIQUP_DISPATCH_RELEASE_ON_PACKAGING: ${{ vars.QUIQUP_DISPATCH_RELEASE_ON_PACKAGING || 'true' }}
+          QUIQUP_DISPATCH_RETRY_AFTER_MINUTES: ${{ vars.QUIQUP_DISPATCH_RETRY_AFTER_MINUTES || '10' }}
+          QUIQUP_DISPATCH_MAX_ATTEMPTS: ${{ vars.QUIQUP_DISPATCH_MAX_ATTEMPTS || '5' }}
+          QUIQUP_DISPATCH_RETRY_HORIZON_HOURS: ${{ vars.QUIQUP_DISPATCH_RETRY_HORIZON_HOURS || '48' }}
+          QUIQUP_DISPATCH_RETRY_INTERVAL_MS: ${{ vars.QUIQUP_DISPATCH_RETRY_INTERVAL_MS || '300000' }}
+          # ── Quiqup cancel (stop the job when its order is cancelled; on by default) ──
+          # strict-customer-preflight also governs whether stock is returned on an unconfirmed
+          # cancel — a variable present in only two of the three required places silently falls
+          # back to the compiled default and changes customer-facing behaviour with no signal.
+          QUIQUP_CANCEL_ENABLED: ${{ vars.QUIQUP_CANCEL_ENABLED || 'true' }}
+          QUIQUP_CANCEL_STRICT_CUSTOMER_PREFLIGHT: ${{ vars.QUIQUP_CANCEL_STRICT_CUSTOMER_PREFLIGHT || 'true' }}
+          QUIQUP_CANCEL_MAX_ATTEMPTS: ${{ vars.QUIQUP_CANCEL_MAX_ATTEMPTS || '5' }}
+          QUIQUP_CANCEL_DEADLINE_MINUTES: ${{ vars.QUIQUP_CANCEL_DEADLINE_MINUTES || '120' }}
+          QUIQUP_CANCEL_RETRY_INTERVAL_MS: ${{ vars.QUIQUP_CANCEL_RETRY_INTERVAL_MS || '60000' }}
+          # ── ERPNext (Frappe) integration (TESTING; read-only, inert unless ERPNEXT_ENABLED=true) ──
+          ERPNEXT_ENABLED: ${{ vars.ERPNEXT_ENABLED || 'false' }}
+          ERPNEXT_BASE_URL: ${{ vars.ERPNEXT_BASE_URL }}
+          ERPNEXT_API_KEY: ${{ secrets.ERPNEXT_API_KEY }}
+          ERPNEXT_API_SECRET: ${{ secrets.ERPNEXT_API_SECRET }}
+          # Order push (PAID order → ERPNext Sales Order + Sales Invoice)
+          ERPNEXT_SYNC_ORDERS: ${{ vars.ERPNEXT_SYNC_ORDERS || 'true' }}
+          ERPNEXT_SUBMIT_DOCUMENTS: ${{ vars.ERPNEXT_SUBMIT_DOCUMENTS || 'true' }}
+          ERPNEXT_COMPANY: ${{ vars.ERPNEXT_COMPANY }}
+          ERPNEXT_AUTO_CREATE_CUSTOMER: ${{ vars.ERPNEXT_AUTO_CREATE_CUSTOMER || 'true' }}
+          ERPNEXT_AUTO_CREATE_ITEMS: ${{ vars.ERPNEXT_AUTO_CREATE_ITEMS || 'true' }}
+          ERPNEXT_DEFAULT_ITEM_GROUP: ${{ vars.ERPNEXT_DEFAULT_ITEM_GROUP }}
+          ERPNEXT_DEFAULT_UOM: ${{ vars.ERPNEXT_DEFAULT_UOM }}
+          ERPNEXT_CUSTOMER_GROUP: ${{ vars.ERPNEXT_CUSTOMER_GROUP }}
+          ERPNEXT_TERRITORY: ${{ vars.ERPNEXT_TERRITORY }}
+          ERPNEXT_SHIPPING_ACCOUNT_HEAD: ${{ vars.ERPNEXT_SHIPPING_ACCOUNT_HEAD }}
+          ERPNEXT_DEFAULT_WAREHOUSE: ${{ vars.ERPNEXT_DEFAULT_WAREHOUSE }}
+          # ── Claude API (AI repair price estimate + sell/trade-in valuation) ──
+          # Without ANTHROPIC_API_KEY both estimates ship disabled and the flows fall
+          # back to manual pricing, so an unset secret looks like a bug rather than a
+          # config gap — set it before enabling the repair/sell pages.
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
+          REPAIR_AI_ESTIMATE_ENABLED: ${{ vars.REPAIR_AI_ESTIMATE_ENABLED || 'true' }}
+          REPAIR_PRICING_PATH: ${{ vars.REPAIR_PRICING_PATH }}
+          SELL_AI_ESTIMATE_ENABLED: ${{ vars.SELL_AI_ESTIMATE_ENABLED || 'true' }}
+          SELL_PRICING_PATH: ${{ vars.SELL_PRICING_PATH }}
+          # ── Storefront AI assistant (public customer-support chatbot) ──
+          # Uses the same ANTHROPIC_API_KEY. ASSISTANT_ENABLED is a repo VARIABLE because this is
+          # the only public endpoint that spends money per request — turning it off must not need
+          # a code deploy. The caps below bound the daily spend; the per-IP rate limit only bounds
+          # a burst.
+          ASSISTANT_ENABLED: ${{ vars.ASSISTANT_ENABLED || 'true' }}
+          ASSISTANT_MODEL: ${{ vars.ASSISTANT_MODEL }}
+          ASSISTANT_TIMEOUT_SECONDS: ${{ vars.ASSISTANT_TIMEOUT_SECONDS || '45' }}
+          ASSISTANT_MAX_MESSAGES_PER_CONVERSATION: ${{ vars.ASSISTANT_MAX_MESSAGES_PER_CONVERSATION || '40' }}
+          ASSISTANT_MAX_CONVERSATIONS_PER_VISITOR_PER_DAY: ${{ vars.ASSISTANT_MAX_CONVERSATIONS_PER_VISITOR_PER_DAY || '20' }}
+          ASSISTANT_MAX_MESSAGES_PER_DAY: ${{ vars.ASSISTANT_MAX_MESSAGES_PER_DAY || '5000' }}
+          ASSISTANT_KNOWLEDGE_PATH: ${{ vars.ASSISTANT_KNOWLEDGE_PATH }}
+          # ── Delivery pricing (AED) ──
+          DELIVERY_FREE_SHIPPING_THRESHOLD_AED: ${{ vars.DELIVERY_FREE_SHIPPING_THRESHOLD_AED || '100.00' }}
+          # One delivery rate for every method and market, below the threshold above. Pickup stays free.
+          DELIVERY_FLAT_FEE_AED: ${{ vars.DELIVERY_FLAT_FEE_AED || '25.00' }}
+          # 30-minute delivery, off. Enforced server-side — hiding the client button closes nothing.
+          DELIVERY_EXPRESS_ENABLED: ${{ vars.DELIVERY_EXPRESS_ENABLED || 'false' }}
+          # RETIRED — all three are read by nothing. Delivery is DELIVERY_FLAT_FEE_AED above, for every
+          # method and market, so changing any of these changes no price.
+          DELIVERY_EXPRESS_FEE_AED: ${{ vars.DELIVERY_EXPRESS_FEE_AED || '20.00' }}
+          DELIVERY_QUIQUP_FEE_AED: ${{ vars.DELIVERY_QUIQUP_FEE_AED || '15.00' }}
+          DELIVERY_STANDARD_FEE_AED: ${{ vars.DELIVERY_STANDARD_FEE_AED || '15.00' }}
+          # Still live, but for DISPATCH not pricing: where an order may be handed to Quiqup.
+          DELIVERY_QUIQUP_COUNTRIES: ${{ vars.DELIVERY_QUIQUP_COUNTRIES || 'UAE' }}
+          # ── Website visitor analytics ──
+          # ANALYTICS_ENABLED is the kill switch on the storefront page-view beacon, the only
+          # unauthenticated write endpoint; it must be flippable from repo vars, not a code deploy.
+          # Every var is optional — docker-compose.app.yml supplies the same defaults, so an unset
+          # or empty value here still boots.
+          ANALYTICS_ENABLED: ${{ vars.ANALYTICS_ENABLED || 'true' }}
+          ANALYTICS_RETENTION_DAYS: ${{ vars.ANALYTICS_RETENTION_DAYS || '400' }}
+          ANALYTICS_IP_SALT: ${{ secrets.ANALYTICS_IP_SALT }}
+          # Expo access token (secret). Sent with every push so Expo's Enhanced push security can be
+          # switched on. Blank = pushes go unsigned, as before.
+          EXPO_ACCESS_TOKEN: ${{ secrets.EXPO_ACCESS_TOKEN }}
+          # Cloudflare Turnstile secret for the partner forms (secret). Blank = no check. Set it only once
+          # both partner sites send the X-Turnstile-Token header, or every application is refused.
+          TURNSTILE_SECRET: ${{ secrets.TURNSTILE_SECRET }}
+          # Days partner applications are kept before the nightly job deletes them. 0 = kept (owner decision).
+          PARTNERSHIP_RETENTION_DAYS: ${{ vars.PARTNERSHIP_RETENTION_DAYS || '0' }}
+          # Sentinel's monitor token (secret), at least 32 characters, or the app refuses to start. Lets the
+          # collector read metrics, health details and /internal/monitor/** over WireGuard. Blank = feed off.
+          MONITOR_TOKEN: ${{ secrets.MONITOR_TOKEN }}
+          # ── Distributor programme (distributor.dithari.com). Repo VARIABLES, except the two Stripe secrets.
+          # Every one is optional: docker-compose.app.yml supplies the same safe defaults (all external off).
+          DISTRIBUTOR_DASHBOARD_URL: ${{ vars.DISTRIBUTOR_DASHBOARD_URL || 'https://distributor.dithari.com' }}
+          DISTRIBUTOR_ALLOWED_ORIGINS: ${{ vars.DISTRIBUTOR_ALLOWED_ORIGINS }}
+          DISTRIBUTOR_NOTIFY_EMAILS: ${{ vars.DISTRIBUTOR_NOTIFY_EMAILS }}
+          DISTRIBUTOR_CURRENCY: ${{ vars.DISTRIBUTOR_CURRENCY || 'USD' }}
+          DISTRIBUTOR_VAT_RATE_PERCENT: ${{ vars.DISTRIBUTOR_VAT_RATE_PERCENT || '5' }}
+          DISTRIBUTOR_DELIVERY_STANDARD_FEE: ${{ vars.DISTRIBUTOR_DELIVERY_STANDARD_FEE || '49' }}
+          DISTRIBUTOR_DELIVERY_EXPRESS_FEE: ${{ vars.DISTRIBUTOR_DELIVERY_EXPRESS_FEE || '129' }}
+          DISTRIBUTOR_DELIVERY_FREIGHT_FEE: ${{ vars.DISTRIBUTOR_DELIVERY_FREIGHT_FEE || '390' }}
+          DISTRIBUTOR_BANK_TRANSFER_DUE_DAYS: ${{ vars.DISTRIBUTOR_BANK_TRANSFER_DUE_DAYS || '7' }}
+          DISTRIBUTOR_CARD_ORDER_EXPIRY_HOURS: ${{ vars.DISTRIBUTOR_CARD_ORDER_EXPIRY_HOURS || '48' }}
+          DISTRIBUTOR_INVITE_TTL_HOURS: ${{ vars.DISTRIBUTOR_INVITE_TTL_HOURS || '72' }}
+          DISTRIBUTOR_CATALOG_SYNC_ENABLED: ${{ vars.DISTRIBUTOR_CATALOG_SYNC_ENABLED || 'false' }}
+          DISTRIBUTOR_CATALOG_SYNC_INTERVAL_MS: ${{ vars.DISTRIBUTOR_CATALOG_SYNC_INTERVAL_MS || '1800000' }}
+          DISTRIBUTOR_ERP_PRICE_LIST: ${{ vars.DISTRIBUTOR_ERP_PRICE_LIST || 'Distributor Price' }}
+          DISTRIBUTOR_ERP_WAREHOUSES: ${{ vars.DISTRIBUTOR_ERP_WAREHOUSES }}
+          DISTRIBUTOR_ERP_USE_STANDARD_RATE: ${{ vars.DISTRIBUTOR_ERP_USE_STANDARD_RATE || 'false' }}
+          DISTRIBUTOR_ERP_SYNC_ORDERS: ${{ vars.DISTRIBUTOR_ERP_SYNC_ORDERS || 'false' }}
+          DISTRIBUTOR_ERP_SUBMIT_SALES_ORDERS: ${{ vars.DISTRIBUTOR_ERP_SUBMIT_SALES_ORDERS || 'false' }}
+          DISTRIBUTOR_BANK_NAME: ${{ vars.DISTRIBUTOR_BANK_NAME }}
+          DISTRIBUTOR_BANK_ACCOUNT_NAME: ${{ vars.DISTRIBUTOR_BANK_ACCOUNT_NAME }}
+          DISTRIBUTOR_BANK_IBAN: ${{ vars.DISTRIBUTOR_BANK_IBAN }}
+          DISTRIBUTOR_BANK_SWIFT: ${{ vars.DISTRIBUTOR_BANK_SWIFT }}
+          DISTRIBUTOR_BANK_CURRENCY: ${{ vars.DISTRIBUTOR_BANK_CURRENCY || 'USD' }}
+          DISTRIBUTOR_BANK_ADDRESS: ${{ vars.DISTRIBUTOR_BANK_ADDRESS }}
+          # Stripe: off unless STRIPE_ENABLED=true and both secrets are set (sk_/rk_ key, whsec_ signing secret).
+          STRIPE_ENABLED: ${{ vars.STRIPE_ENABLED || 'false' }}
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
+          STRIPE_PUBLISHABLE_KEY: ${{ vars.STRIPE_PUBLISHABLE_KEY }}
+          STRIPE_WEBHOOK_TOLERANCE_SECONDS: ${{ vars.STRIPE_WEBHOOK_TOLERANCE_SECONDS || '300' }}
+          # ── Distributor commerce policies (checkpoint 2) ──
+          DISTRIBUTOR_UNPAID_CANCEL_DAYS: ${{ vars.DISTRIBUTOR_UNPAID_CANCEL_DAYS || '14' }}
+          DISTRIBUTOR_UNPAID_REMINDER_DAYS_BEFORE: ${{ vars.DISTRIBUTOR_UNPAID_REMINDER_DAYS_BEFORE || '3' }}
+          DISTRIBUTOR_OVERPAYMENT_TO_CREDIT: ${{ vars.DISTRIBUTOR_OVERPAYMENT_TO_CREDIT || 'true' }}
+          DISTRIBUTOR_BUYER_CAN_SUBMIT_PROOF: ${{ vars.DISTRIBUTOR_BUYER_CAN_SUBMIT_PROOF || 'false' }}
+          DISTRIBUTOR_RETURN_WINDOW_DAYS: ${{ vars.DISTRIBUTOR_RETURN_WINDOW_DAYS || '14' }}
+          DISTRIBUTOR_RETURN_DEFECT_DAYS: ${{ vars.DISTRIBUTOR_RETURN_DEFECT_DAYS || '365' }}
+          DISTRIBUTOR_STORE_SALES_TO_ERP: ${{ vars.DISTRIBUTOR_STORE_SALES_TO_ERP || 'false' }}
+          # Distributor programme and network (checkpoint 2): owner decisions, with the defaults the code has.
+          DISTRIBUTOR_PROGRAMME_JOBS_ENABLED: ${{ vars.DISTRIBUTOR_PROGRAMME_JOBS_ENABLED || 'true' }}
+          DISTRIBUTOR_LEAD_RESPONSE_HOURS: ${{ vars.DISTRIBUTOR_LEAD_RESPONSE_HOURS || '48' }}
+          DISTRIBUTOR_SELL_OUT_DUE_DAY: ${{ vars.DISTRIBUTOR_SELL_OUT_DUE_DAY || '5' }}
+          DISTRIBUTOR_SELL_OUT_FIRST_PERIOD: ${{ vars.DISTRIBUTOR_SELL_OUT_FIRST_PERIOD }}
+          DISTRIBUTOR_REBATE_TIERS: ${{ vars.DISTRIBUTOR_REBATE_TIERS || '90:1,100:2,120:3' }}
+          DISTRIBUTOR_MDF_ACCRUAL_PERCENT: ${{ vars.DISTRIBUTOR_MDF_ACCRUAL_PERCENT || '1' }}
+          DISTRIBUTOR_DOCUMENT_EXPIRY_WARNING_DAYS: ${{ vars.DISTRIBUTOR_DOCUMENT_EXPIRY_WARNING_DAYS || '30' }}
+          DISTRIBUTOR_SUPPORT_RESPONSE_HOURS: ${{ vars.DISTRIBUTOR_SUPPORT_RESPONSE_HOURS || 'urgent:4,high:8,normal:24,low:48' }}
+          DISTRIBUTOR_SUPPORT_REOPEN_DAYS: ${{ vars.DISTRIBUTOR_SUPPORT_REOPEN_DAYS || '7' }}
+          DISTRIBUTOR_SUPPORT_NOTIFY_EMAILS: ${{ vars.DISTRIBUTOR_SUPPORT_NOTIFY_EMAILS }}
+          # ── Twilio ──
+          TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
+          TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
+          TWILIO_PHONE_NUMBER: ${{ secrets.TWILIO_PHONE_NUMBER }}
+          TWILIO_VERIFY_SERVICE_SID: ${{ secrets.TWILIO_VERIFY_SERVICE_SID }}
+          # ── Storage / push ──
+          FIREBASE_SERVICE_ACCOUNT_KEY: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_KEY }}
+          COURIER_SERVICE_PRIVATE_KEY: ${{ secrets.COURIER_SERVICE_PRIVATE_KEY }}
+          CONTABO_S3_ENDPOINT: ${{ secrets.CONTABO_S3_ENDPOINT }}
+          CONTABO_S3_ACCESS_KEY: ${{ secrets.CONTABO_S3_ACCESS_KEY }}
+          CONTABO_S3_SECRET_KEY: ${{ secrets.CONTABO_S3_SECRET_KEY }}
+          CONTABO_S3_BUCKET_NAME: ${{ secrets.CONTABO_S3_BUCKET_NAME }}
+          CONTABO_S3_PUBLIC_URL: ${{ secrets.CONTABO_S3_PUBLIC_URL }}
+          # Public CDN hostname images are signed for. Empty = serve from the object store.
+          CONTABO_CDN_URL: ${{ secrets.CONTABO_CDN_URL }}
+          # ── Never passed by the deploy, so production ran with compose's default. Written empty, which
+          # keeps that default (each has one in docker-compose.app.yml). ──
+          ANALYTICS_METRICS_CACHE_SECONDS: ''
+          ANALYTICS_ACTIVE_WINDOW_MINUTES: ''
+          FIREBASE_ENABLED: ''
+        with:
+          host: ${{ secrets[matrix.host_secret] }}
+          fingerprint: ${{ secrets[matrix.fingerprint_secret] }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          command_timeout: 5m
+          # Every key of deploy/backend.env.example, in its order (a test checks).
+          envs: DB_USERNAME,DB_PASSWORD,HIBERNATE_DDL_AUTO,REDIS_PASSWORD,RABBITMQ_USERNAME,RABBITMQ_PASSWORD,JWT_SECRET,JWT_ACCESS_TOKEN_MINUTES,JWT_REFRESH_TOKEN_DAYS,JWT_REFRESH_REUSE_GRACE_SECONDS,JWT_REFRESH_MAX_SESSION_DAYS,DASHBOARD_ALLOWED_ORIGINS,DASHBOARD_SESSION_MAX_HOURS,AUTH_SIGNUP_REQUIRE_NONCE,RBAC_STRICT_PERMISSIONS,MFA_SECRET_ENCRYPTION_KEY,MFA_ENABLED,MFA_EXEMPT_EMAILS,MFA_EXEMPT_KEY,BOOTSTRAP_ADMIN_EMAIL,BOOTSTRAP_ADMIN_PASSWORD,CORS_ALLOWED_ORIGINS,WEB_BASE_URL,LEGAL_NAME,LEGAL_ADDRESS,WATERMARK_ENABLED,WATERMARK_LOGO,RATE_LIMIT_BYPASS_KEY,TRUST_FORWARDED_HEADERS,TRUSTED_PROXIES,CLIENT_IP_HEADER,ADMIN_RATE_LIMIT_PER_MINUTE,AUTH_REFRESH_RATE_LIMIT_PER_MINUTE,PUBLIC_RATE_LIMIT_PER_MINUTE,SPRING_JPA_OPEN_IN_VIEW,COD_ENABLED,COD_COUNTRIES,COD_MAX_ORDER_AED,PAYMENTS_CART_FIRST_ENABLED,PROMO_AMOUNT_CURRENCY,ENFORCE_PRODUCT_STOCK,CATALOG_FIRST_CATEGORY,VAT_RATE_PERCENT,VAT_COUNTRIES,SENDGRID_API_KEY,SENDGRID_FROM_EMAIL,GOOGLE_ALLOWED_AUDIENCES,GOOGLE_CLIENT_ID,GOOGLE_CLIENT_SECRET,GOOGLE_REDIRECT_URI,APPLE_TEAM_ID,APPLE_CLIENT_ID,APPLE_IOS_CLIENT_ID,APPLE_KEY_ID,APPLE_PRIVATE_KEY,APPLE_REDIRECT_URI,PAYMOB_API_KEY,PAYMOB_SECRET_KEY,PAYMOB_PUBLIC_KEY,PAYMOB_HMAC_SECRET,PAYMOB_NOTIFICATION_URL,PAYMOB_REDIRECTION_URL,PAYMOB_CARD_INTEGRATION_ID,PAYMOB_CARD_IFRAME_ID,PAYMOB_TABBY_INTEGRATION_ID,PAYMOB_TAMARA_INTEGRATION_ID,PAYMOB_STRICT_PAID_CHECK,PAYMOB_OWNER_ID,WEBHOOK_MAX_BODY_BYTES,WEBHOOK_REJECTED_RETENTION_DAYS,QUIQUP_ENABLED,QUIQUP_BASE_URL,QUIQUP_AUTH_MODE,QUIQUP_API_KEY,QUIQUP_API_KEY_HEADER,QUIQUP_API_KEY_PREFIX,QUIQUP_ACCOUNT_ID,QUIQUP_WEBHOOK_SECRET,QUIQUP_WEBHOOK_REQUIRE_SIGNATURE,QUIQUP_WEBHOOK_MAX_AGE_SECONDS,QUIQUP_WEBHOOK_EVENT_RETENTION_DAYS,QUIQUP_WEBHOOK_TOKEN,QUIQUP_WEBHOOK_TOKEN_HEADER,QUIQUP_ALLOW_PRODUCTION_WRITES,QUIQUP_TIMEOUT_MS,QUIQUP_CONNECT_TIMEOUT_MS,QUIQUP_DISPATCH_ENABLED,QUIQUP_DISPATCH_KIND,QUIQUP_DISPATCH_AUTO_READY,QUIQUP_DISPATCH_RELEASE_ON_PACKAGING,QUIQUP_DISPATCH_RETRY_AFTER_MINUTES,QUIQUP_DISPATCH_MAX_ATTEMPTS,QUIQUP_DISPATCH_RETRY_HORIZON_HOURS,QUIQUP_DISPATCH_RETRY_INTERVAL_MS,QUIQUP_CANCEL_ENABLED,QUIQUP_CANCEL_STRICT_CUSTOMER_PREFLIGHT,QUIQUP_CANCEL_MAX_ATTEMPTS,QUIQUP_CANCEL_DEADLINE_MINUTES,QUIQUP_CANCEL_RETRY_INTERVAL_MS,ERPNEXT_ENABLED,ERPNEXT_BASE_URL,ERPNEXT_API_KEY,ERPNEXT_API_SECRET,ERPNEXT_SYNC_ORDERS,ERPNEXT_SUBMIT_DOCUMENTS,ERPNEXT_COMPANY,ERPNEXT_AUTO_CREATE_CUSTOMER,ERPNEXT_AUTO_CREATE_ITEMS,ERPNEXT_DEFAULT_ITEM_GROUP,ERPNEXT_DEFAULT_UOM,ERPNEXT_CUSTOMER_GROUP,ERPNEXT_TERRITORY,ERPNEXT_SHIPPING_ACCOUNT_HEAD,ERPNEXT_DEFAULT_WAREHOUSE,ANTHROPIC_API_KEY,ANTHROPIC_MODEL,REPAIR_AI_ESTIMATE_ENABLED,REPAIR_PRICING_PATH,SELL_AI_ESTIMATE_ENABLED,SELL_PRICING_PATH,ASSISTANT_ENABLED,ASSISTANT_MODEL,ASSISTANT_TIMEOUT_SECONDS,ASSISTANT_MAX_MESSAGES_PER_CONVERSATION,ASSISTANT_MAX_CONVERSATIONS_PER_VISITOR_PER_DAY,ASSISTANT_MAX_MESSAGES_PER_DAY,ASSISTANT_KNOWLEDGE_PATH,DELIVERY_FREE_SHIPPING_THRESHOLD_AED,DELIVERY_FLAT_FEE_AED,DELIVERY_EXPRESS_ENABLED,DELIVERY_EXPRESS_FEE_AED,DELIVERY_QUIQUP_FEE_AED,DELIVERY_STANDARD_FEE_AED,DELIVERY_QUIQUP_COUNTRIES,ANALYTICS_ENABLED,ANALYTICS_RETENTION_DAYS,ANALYTICS_METRICS_CACHE_SECONDS,ANALYTICS_ACTIVE_WINDOW_MINUTES,ANALYTICS_IP_SALT,EXPO_ACCESS_TOKEN,TURNSTILE_SECRET,PARTNERSHIP_RETENTION_DAYS,MONITOR_TOKEN,DISTRIBUTOR_DASHBOARD_URL,DISTRIBUTOR_ALLOWED_ORIGINS,DISTRIBUTOR_NOTIFY_EMAILS,DISTRIBUTOR_CURRENCY,DISTRIBUTOR_VAT_RATE_PERCENT,DISTRIBUTOR_DELIVERY_STANDARD_FEE,DISTRIBUTOR_DELIVERY_EXPRESS_FEE,DISTRIBUTOR_DELIVERY_FREIGHT_FEE,DISTRIBUTOR_BANK_TRANSFER_DUE_DAYS,DISTRIBUTOR_CARD_ORDER_EXPIRY_HOURS,DISTRIBUTOR_INVITE_TTL_HOURS,DISTRIBUTOR_CATALOG_SYNC_ENABLED,DISTRIBUTOR_CATALOG_SYNC_INTERVAL_MS,DISTRIBUTOR_ERP_PRICE_LIST,DISTRIBUTOR_ERP_WAREHOUSES,DISTRIBUTOR_ERP_USE_STANDARD_RATE,DISTRIBUTOR_ERP_SYNC_ORDERS,DISTRIBUTOR_ERP_SUBMIT_SALES_ORDERS,DISTRIBUTOR_BANK_NAME,DISTRIBUTOR_BANK_ACCOUNT_NAME,DISTRIBUTOR_BANK_IBAN,DISTRIBUTOR_BANK_SWIFT,DISTRIBUTOR_BANK_CURRENCY,DISTRIBUTOR_BANK_ADDRESS,STRIPE_ENABLED,STRIPE_SECRET_KEY,STRIPE_WEBHOOK_SECRET,STRIPE_PUBLISHABLE_KEY,STRIPE_WEBHOOK_TOLERANCE_SECONDS,DISTRIBUTOR_UNPAID_CANCEL_DAYS,DISTRIBUTOR_UNPAID_REMINDER_DAYS_BEFORE,DISTRIBUTOR_OVERPAYMENT_TO_CREDIT,DISTRIBUTOR_BUYER_CAN_SUBMIT_PROOF,DISTRIBUTOR_RETURN_WINDOW_DAYS,DISTRIBUTOR_RETURN_DEFECT_DAYS,DISTRIBUTOR_STORE_SALES_TO_ERP,DISTRIBUTOR_PROGRAMME_JOBS_ENABLED,DISTRIBUTOR_LEAD_RESPONSE_HOURS,DISTRIBUTOR_SELL_OUT_DUE_DAY,DISTRIBUTOR_SELL_OUT_FIRST_PERIOD,DISTRIBUTOR_REBATE_TIERS,DISTRIBUTOR_MDF_ACCRUAL_PERCENT,DISTRIBUTOR_DOCUMENT_EXPIRY_WARNING_DAYS,DISTRIBUTOR_SUPPORT_RESPONSE_HOURS,DISTRIBUTOR_SUPPORT_REOPEN_DAYS,DISTRIBUTOR_SUPPORT_NOTIFY_EMAILS,TWILIO_ACCOUNT_SID,TWILIO_AUTH_TOKEN,TWILIO_PHONE_NUMBER,TWILIO_VERIFY_SERVICE_SID,CONTABO_S3_ENDPOINT,CONTABO_S3_ACCESS_KEY,CONTABO_S3_SECRET_KEY,CONTABO_S3_BUCKET_NAME,CONTABO_S3_PUBLIC_URL,CONTABO_CDN_URL,COURIER_SERVICE_PRIVATE_KEY,FIREBASE_ENABLED,FIREBASE_SERVICE_ACCOUNT_KEY
+          script: |
+            set -euo pipefail
+            umask 077
+            cd ${{ env.DEPLOY_PATH }}
+
+            SERVER_ENV_FILE="${{ env.SERVER_ENV_FILE }}"
+            SERVER_ENV_DIR=$(dirname "$SERVER_ENV_FILE")
+            SERVER_ENV_TEMPLATE=incoming/deploy/backend.env.example
+            OVERWRITE="${{ inputs.overwrite && 'true' || 'false' }}"
+            GENERATED_ON="${{ needs.check.outputs.date }}"
+
+            mkdir -p "$SERVER_ENV_DIR"
+            chmod 700 "$SERVER_ENV_DIR"
+            if [ -e "$SERVER_ENV_FILE" ] && [ "$OVERWRITE" != "true" ]; then
+              echo "ERROR: $SERVER_ENV_FILE is already on ${{ matrix.name }}, so nothing was written."
+              echo "To replace it with the values in GitHub, run this again with overwrite ticked."
+              exit 1
+            fi
+            if [ ! -f "$SERVER_ENV_TEMPLATE" ]; then
+              echo "ERROR: the settings template did not arrive ($SERVER_ENV_TEMPLATE). Nothing was written."
+              exit 1
+            fi
+
+            # The keys, in the template's order.
+            KEYS=$(grep -o -E '^[A-Za-z_][A-Za-z0-9_]*=' "$SERVER_ENV_TEMPLATE" | tr -d =)
+
+            # Written beside the real file and moved into place only once every value is in, so a refusal
+            # leaves the server as it was.
+            TMP_FILE=$(mktemp "$SERVER_ENV_DIR/.backend.env.XXXXXX")
+            trap 'rm -f "$TMP_FILE"' EXIT
+            {
+              echo "# Backend settings, read by docker compose --env-file. Reference: docs/ops/server-env.md (backend repo)."
+              echo "# Generated by .github/workflows/server-env-migrate.yml on $GENERATED_ON from the GitHub secrets and"
+              echo "# variables the deploy used. Keep this file identical on both web servers."
+            } > "$TMP_FILE"
+
+            COUNT=0
+            REFUSED=""
+            for key in $KEYS; do
+              value="${!key-}"
+              case "$key" in
+                APPLE_PRIVATE_KEY)
+                  # One line, the PEM lines joined by a literal \n, which the app turns back into line
+                  # breaks (AppleOAuthService.parsePrivateKey).
+                  value=$(printf '%s' "$value" | tr -d '\r' | awk 'NR > 1 { printf "%s", "\\n" } { printf "%s", $0 }') ;;
+                COURIER_SERVICE_PRIVATE_KEY)
+                  # A literal \n would not parse here (CourierServiceTokenProvider), but base64 of the whole PEM
+                  # does, so a key with line breaks is written as that.
+                  case "$value" in
+                    *$'\n'*|*$'\r'*) value=$(printf '%s' "$value" | base64 | tr -d '\r\n') ;;
+                  esac ;;
+                FIREBASE_SERVICE_ACCOUNT_KEY)
+                  # base64 -d skips line breaks, so a wrapped key decodes to the same JSON without them.
+                  value=$(printf '%s' "$value" | tr -d '\r\n') ;;
+              esac
+              # Compose would take a backslash before the closing quote as escaping it.
+              case "$value" in
+                *\'*|*$'\n'*|*$'\r'*|*\\) REFUSED="$REFUSED $key"; continue ;;
+              esac
+              printf "%s='%s'\n" "$key" "$value" >> "$TMP_FILE"
+              COUNT=$((COUNT + 1))
+            done
+            if [ -n "$REFUSED" ]; then
+              echo "ERROR: these values hold a line break or a single quote, or end in a backslash, which the settings file cannot:$REFUSED"
+              echo "Nothing was written on ${{ matrix.name }}. docs/ops/server-env.md says what to do."
+              exit 1
+            fi
+            chmod 600 "$TMP_FILE"
+            mv -f "$TMP_FILE" "$SERVER_ENV_FILE"
+            trap - EXIT
+
+            # Names and counts only: no value is printed.
+            FINGERPRINT=$({ sha256sum "$SERVER_ENV_FILE" 2>/dev/null || shasum -a 256 "$SERVER_ENV_FILE"; } | cut -c1-12)
+            echo "Wrote $SERVER_ENV_FILE on ${{ matrix.name }}: $COUNT keys, fingerprint $FINGERPRINT."
+            echo "Both web servers must show the same fingerprint. Nothing was restarted."
