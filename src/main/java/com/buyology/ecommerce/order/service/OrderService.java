@@ -2033,8 +2033,38 @@ public class OrderService {
 
     public Page<OrderSummaryResponse> listAllOrders(OrderStatus status, DeliveryMethod deliveryMethod,
                                                      UUID storeId, UUID supplierId, int page, int size) {
+        return listAllOrders(status, deliveryMethod, storeId, supplierId, null, null, page, size);
+    }
+
+    /** Stand-ins for an open end of the admin list's date window (older/newer than any order). */
+    static final Instant ORDERS_OPEN_START = Instant.parse("1970-01-01T00:00:00Z");
+    static final Instant ORDERS_OPEN_END = Instant.parse("9999-01-01T00:00:00Z");
+
+    /**
+     * The admin order list, newest first.
+     *
+     * <p>{@code from}/{@code to} filter on the order's creation time as whole UTC days, both inclusive —
+     * the same days the revenue and sales reports use. Either may be null for an open end.
+     *
+     * <p>Not scoped to the caller: whoever passes the endpoint's guard sees every store's orders unless
+     * {@code storeId} is given.
+     *
+     * @throws IllegalArgumentException (400) when {@code from} is after {@code to}
+     */
+    public Page<OrderSummaryResponse> listAllOrders(OrderStatus status, DeliveryMethod deliveryMethod,
+                                                     UUID storeId, UUID supplierId,
+                                                     java.time.LocalDate from, java.time.LocalDate to,
+                                                     int page, int size) {
+        if (from != null && to != null && from.isAfter(to)) {
+            throw new IllegalArgumentException("from must not be after to");
+        }
+        Instant createdFrom = from != null
+                ? from.atStartOfDay(java.time.ZoneOffset.UTC).toInstant() : ORDERS_OPEN_START;
+        Instant createdBefore = to != null
+                ? to.plusDays(1).atStartOfDay(java.time.ZoneOffset.UTC).toInstant() : ORDERS_OPEN_END;
         PageRequest pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
-        return toSummaryPage(orderRepo.findAllWithFilters(status, deliveryMethod, storeId, supplierId, pageable));
+        return toSummaryPage(orderRepo.findAllWithFilters(
+                status, deliveryMethod, storeId, supplierId, createdFrom, createdBefore, pageable));
     }
 
     /** Orders containing the given supplier's items — for the supplier portal orders view. */

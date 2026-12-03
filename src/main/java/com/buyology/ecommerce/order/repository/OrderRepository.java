@@ -63,15 +63,24 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
 
     List<Order> findAllByUserIdAndStatusOrderByCreatedAtDesc(UUID userId, OrderStatus status);
 
+    /**
+     * The admin order list. {@code createdFrom} (inclusive) and {@code createdBefore} (exclusive) bound
+     * the order's creation time; the caller passes far-past/far-future instants for an open end, so
+     * no temporal parameter is ever bound as NULL.
+     */
     @Query("SELECT DISTINCT o FROM Order o JOIN o.items i " +
            "WHERE (:status IS NULL OR o.status = :status) " +
            "AND (:deliveryMethod IS NULL OR o.deliveryMethod = :deliveryMethod) " +
            "AND (:storeId IS NULL OR i.storeId = :storeId) " +
-           "AND (:supplierId IS NULL OR i.supplierId = :supplierId)")
+           "AND (:supplierId IS NULL OR i.supplierId = :supplierId) " +
+           "AND o.createdAt >= :createdFrom " +
+           "AND o.createdAt < :createdBefore")
     Page<Order> findAllWithFilters(@Param("status") OrderStatus status,
                                    @Param("deliveryMethod") DeliveryMethod deliveryMethod,
                                    @Param("storeId") UUID storeId,
                                    @Param("supplierId") UUID supplierId,
+                                   @Param("createdFrom") Instant createdFrom,
+                                   @Param("createdBefore") Instant createdBefore,
                                    Pageable pageable);
 
     /** Orders that contain at least one item belonging to the given supplier. */

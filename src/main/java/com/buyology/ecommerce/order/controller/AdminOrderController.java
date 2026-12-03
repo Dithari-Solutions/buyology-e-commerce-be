@@ -34,7 +34,8 @@ public class AdminOrderController {
     }
 
     /**
-     * List all orders with optional filtering by status, delivery method, and store.
+     * List all orders with optional filtering by status, delivery method, store, supplier and
+     * creation date ({@code from}/{@code to}: YYYY-MM-DD, inclusive, UTC days).
      */
     @GetMapping
     @PreAuthorize("hasRole('SUPERADMIN') or hasAuthority('order:read') or @rbacPolicy.legacyAdmin()")
@@ -43,10 +44,16 @@ public class AdminOrderController {
             @RequestParam(required = false) DeliveryMethod deliveryMethod,
             @RequestParam(required = false) java.util.UUID storeId,
             @RequestParam(required = false) java.util.UUID supplierId,
+            @RequestParam(required = false)
+            @org.springframework.format.annotation.DateTimeFormat(
+                    iso = org.springframework.format.annotation.DateTimeFormat.ISO.DATE) java.time.LocalDate from,
+            @RequestParam(required = false)
+            @org.springframework.format.annotation.DateTimeFormat(
+                    iso = org.springframework.format.annotation.DateTimeFormat.ISO.DATE) java.time.LocalDate to,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
         return ApiResponse.success(
-                orderService.listAllOrders(status, deliveryMethod, storeId, supplierId, page, size),
+                orderService.listAllOrders(status, deliveryMethod, storeId, supplierId, from, to, page, size),
                 "Orders fetched successfully");
     }
 
