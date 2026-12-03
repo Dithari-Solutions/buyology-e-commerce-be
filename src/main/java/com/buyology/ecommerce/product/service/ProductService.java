@@ -331,18 +331,54 @@ public class ProductService {
         return ApiResponse.success(responses, "Products fetched successfully");
     }
 
-    /** Server-side paginated + searchable admin product list (SKU / any-language title). */
+    /** Server-side paginated + searchable admin product list, newest first, no category filter. */
     public ResponseEntity<ApiResponse<com.buyology.ecommerce.common.response.PageResponse<ProductResponse>>> getAllProductsAdminPaged(
             String lang, String search, String status, int page, int size) {
+        return getAllProductsAdminPaged(lang, search, status, null, null, null, page, size);
+    }
+
+    /**
+     * A stand-in for "no category filter". The repository query always binds a non-empty id list
+     * (an empty IN list is not portable SQL) and ignores it when its filter flag is false.
+     */
+    private static final UUID NO_CATEGORY_FILTER = new UUID(0L, 0L);
+
+    /**
+     * Server-side paginated, searchable and sortable admin product list (all statuses but trash).
+     *
+     * @param search     case-insensitive substring of the product SKU, a variant SKU, any title, the
+     *                   brand name or the category name (any language)
+     * @param categoryId only this category and the categories below it; null for all
+     * @param sort       createdAt (default) | name | quantity | category — see {@link AdminProductSort}
+     * @param dir        asc | desc; defaults to desc for createdAt and asc otherwise
+     * @throws IllegalArgumentException (400) for an unknown sort/dir or category
+     */
+    public ResponseEntity<ApiResponse<com.buyology.ecommerce.common.response.PageResponse<ProductResponse>>> getAllProductsAdminPaged(
+            String lang, String search, String status, UUID categoryId, String sort, String dir, int page, int size) {
+        AdminProductSort order = AdminProductSort.parse(sort, dir);
         // Empty string (not null) so Postgres can type the LIKE/CONCAT param — a null
         // bind in '%'||?||'%' is inferred as bytea and blows up lower(bytea).
         String q = (search == null) ? "" : search.trim();
         String st = (status == null || status.isBlank() || "ALL".equalsIgnoreCase(status)) ? null : status.toUpperCase();
+        // Translations are stored with upper-case language codes; the sort joins compare exactly.
+        String language = (lang == null || lang.isBlank()) ? "EN" : lang.trim().toUpperCase(java.util.Locale.ROOT);
+
+        java.util.Collection<UUID> categoryIds = List.of(NO_CATEGORY_FILTER);
+        boolean filterCategory = categoryId != null;
+        if (filterCategory) {
+            List<ProductCategory> allCategories = categoryRepository.findAll();
+            if (allCategories.stream().noneMatch(c -> categoryId.equals(c.getId()))) {
+                throw new IllegalArgumentException("Category not found with id: " + categoryId);
+            }
+            categoryIds = CategoryTree.selfAndDescendants(categoryId, allCategories);
+        }
+
+        // Unsorted on purpose: the ORDER BY lives in the query, steered by the validated sort.
         org.springframework.data.domain.Pageable pageable = org.springframework.data.domain.PageRequest.of(
-                Math.max(0, page), Math.min(Math.max(1, size), 100),
-                org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.DESC, "createdAt"));
-        org.springframework.data.domain.Page<Product> pg = productRepository.searchAdmin(q, st, pageable);
-        List<ProductResponse> content = toResponseBatch(pg.getContent(), lang, true);
+                Math.max(0, page), Math.min(Math.max(1, size), 100));
+        org.springframework.data.domain.Page<Product> pg = productRepository.searchAdminSorted(
+                q, st, filterCategory, categoryIds, language, order.key(), order.direction(), pageable);
+        List<ProductResponse> content = toResponseBatch(pg.getContent(), language, true);
         return ApiResponse.success(
                 com.buyology.ecommerce.common.response.PageResponse.of(pg, content),
                 "Products fetched successfully");

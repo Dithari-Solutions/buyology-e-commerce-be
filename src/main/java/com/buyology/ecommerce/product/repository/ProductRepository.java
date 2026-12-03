@@ -38,6 +38,93 @@ public interface ProductRepository extends JpaRepository<Product, UUID>, JpaSpec
             """)
     Page<Product> searchAdmin(@Param("q") String q, @Param("status") String status, Pageable pageable);
 
+    /**
+     * The admin product list with sorting and a category filter.
+     *
+     * <p>Filters are EXISTS subqueries rather than joins, so no row is multiplied and no DISTINCT is
+     * needed. That matters because Postgres refuses ORDER BY on an expression that is not in a
+     * SELECT DISTINCT list, and the sort keys here come from joined rows. The two joins that ARE made
+     * pick exactly one row each — the requested language's product title and category name — because
+     * (product_id, language) and (category_id, language) are unique, so they never multiply rows either.
+     *
+     * <p>The ORDER BY is fixed and steered by {@code sortKey}/{@code sortDir}, which the service has
+     * already validated: each CASE is NULL for every row unless its key is the one asked for, and a
+     * constant NULL does not reorder anything. The first CASE puts rows with no value for the chosen
+     * key (no title or category name in this language, or an untracked {@code availableQuantity}) last
+     * in both directions. createdAt DESC, id is the tie-breaker so pages never overlap or skip.
+     *
+     * <p>Search matches, case-insensitively as a substring: the product SKU, any variant SKU, any
+     * translation's title, the brand's name and the category's name in any language.
+     *
+     * @param lang           upper-case language code, compared exactly (translations are stored upper-case)
+     * @param filterCategory false to ignore {@code categoryIds} (which must still be non-empty)
+     * @param sortKey        createdAt | name | quantity | category
+     * @param sortDir        asc | desc
+     */
+    @Query(value = """
+            SELECT p FROM Product p
+            LEFT JOIN ProductTranslation t ON t.product = p AND t.language = :lang
+            LEFT JOIN ProductCategoryTranslation ct ON ct.category = p.category AND ct.language = :lang
+            WHERE p.status <> 'DELETED'
+              AND (:status IS NULL OR p.status = :status)
+              AND (:filterCategory = false OR p.category.id IN :categoryIds)
+              AND (:q = ''
+                   OR LOWER(p.sku) LIKE LOWER(CONCAT('%', :q, '%'))
+                   OR EXISTS (SELECT 1 FROM ProductTranslation st
+                              WHERE st.product = p AND LOWER(st.title) LIKE LOWER(CONCAT('%', :q, '%')))
+                   OR EXISTS (SELECT 1 FROM ProductVariant v
+                              WHERE v.product = p AND LOWER(v.sku) LIKE LOWER(CONCAT('%', :q, '%')))
+                   OR EXISTS (SELECT 1 FROM BrandTranslation bt
+                              WHERE bt.brand = p.brand AND LOWER(bt.name) LIKE LOWER(CONCAT('%', :q, '%')))
+                   OR EXISTS (SELECT 1 FROM ProductCategoryTranslation sct
+                              WHERE sct.category = p.category AND LOWER(sct.name) LIKE LOWER(CONCAT('%', :q, '%'))))
+            ORDER BY
+              CASE WHEN (:sortKey = 'name' AND t.title IS NULL)
+                     OR (:sortKey = 'category' AND ct.name IS NULL)
+                     OR (:sortKey = 'quantity' AND p.availableQuantity IS NULL) THEN 1 ELSE 0 END ASC,
+              CASE WHEN :sortKey = 'name' AND :sortDir = 'asc' THEN LOWER(t.title) END ASC,
+              CASE WHEN :sortKey = 'name' AND :sortDir = 'desc' THEN LOWER(t.title) END DESC,
+              CASE WHEN :sortKey = 'category' AND :sortDir = 'asc' THEN LOWER(ct.name) END ASC,
+              CASE WHEN :sortKey = 'category' AND :sortDir = 'desc' THEN LOWER(ct.name) END DESC,
+              CASE WHEN :sortKey = 'quantity' AND :sortDir = 'asc' THEN p.availableQuantity END ASC,
+              CASE WHEN :sortKey = 'quantity' AND :sortDir = 'desc' THEN p.availableQuantity END DESC,
+              CASE WHEN :sortKey = 'createdAt' AND :sortDir = 'asc' THEN p.createdAt END ASC,
+              p.createdAt DESC,
+              p.id ASC
+            """,
+            countQuery = """
+            SELECT COUNT(p) FROM Product p
+            WHERE p.status <> 'DELETED'
+              AND (:status IS NULL OR p.status = :status)
+              AND (:filterCategory = false OR p.category.id IN :categoryIds)
+              AND (:q = ''
+                   OR LOWER(p.sku) LIKE LOWER(CONCAT('%', :q, '%'))
+                   OR EXISTS (SELECT 1 FROM ProductTranslation st
+                              WHERE st.product = p AND LOWER(st.title) LIKE LOWER(CONCAT('%', :q, '%')))
+                   OR EXISTS (SELECT 1 FROM ProductVariant v
+                              WHERE v.product = p AND LOWER(v.sku) LIKE LOWER(CONCAT('%', :q, '%')))
+                   OR EXISTS (SELECT 1 FROM BrandTranslation bt
+                              WHERE bt.brand = p.brand AND LOWER(bt.name) LIKE LOWER(CONCAT('%', :q, '%')))
+                   OR EXISTS (SELECT 1 FROM ProductCategoryTranslation sct
+                              WHERE sct.category = p.category AND LOWER(sct.name) LIKE LOWER(CONCAT('%', :q, '%'))))
+            """)
+    Page<Product> searchAdminSorted(@Param("q") String q,
+                                    @Param("status") String status,
+                                    @Param("filterCategory") boolean filterCategory,
+                                    @Param("categoryIds") java.util.Collection<UUID> categoryIds,
+                                    @Param("lang") String lang,
+                                    @Param("sortKey") String sortKey,
+                                    @Param("sortDir") String sortDir,
+                                    Pageable pageable);
+
+    /**
+     * Every product, trashed ones included, whose own SKU equals {@code sku} ignoring case. The
+     * {@code products.sku} unique constraint covers DELETED rows too, so a trashed product still blocks
+     * its SKU — which is exactly what the dashboard's "already used" warning needs to show.
+     */
+    @Query("SELECT p FROM Product p WHERE LOWER(p.sku) = LOWER(:sku)")
+    List<Product> findAllBySkuIgnoreCase(@Param("sku") String sku);
+
     long countByStatusNot(String status);
 
     long countByStatus(String status);

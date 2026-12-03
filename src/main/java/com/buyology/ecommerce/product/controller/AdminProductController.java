@@ -3,8 +3,10 @@ package com.buyology.ecommerce.product.controller;
 import com.buyology.ecommerce.common.response.ApiResponse;
 import com.buyology.ecommerce.product.dto.CreateProductRequest;
 import com.buyology.ecommerce.product.dto.ProductResponse;
+import com.buyology.ecommerce.product.dto.SkuLookupResult;
 import com.buyology.ecommerce.product.dto.UpdateProductRequest;
 import com.buyology.ecommerce.product.service.ProductService;
+import com.buyology.ecommerce.product.service.ProductSkuLookupService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -38,10 +40,13 @@ import java.util.UUID;
 public class AdminProductController {
 
     private final ProductService productService;
+    private final ProductSkuLookupService skuLookupService;
     private final ObjectMapper objectMapper;
 
-    public AdminProductController(ProductService productService, ObjectMapper objectMapper) {
+    public AdminProductController(ProductService productService, ProductSkuLookupService skuLookupService,
+                                  ObjectMapper objectMapper) {
         this.productService = productService;
+        this.skuLookupService = skuLookupService;
         this.objectMapper = objectMapper;
     }
 
@@ -93,16 +98,35 @@ public class AdminProductController {
         return productService.getAllProductsAdmin(lang);
     }
 
-    @Operation(summary = "Paginated + searchable product list (all statuses)")
+    @Operation(summary = "Paginated, searchable and sortable product list (all statuses but trash)",
+            description = "search matches the product SKU, variant SKUs, any title, the brand name and the "
+                    + "category name (any language). sort: createdAt (default) | name | quantity | category; "
+                    + "dir: asc | desc (default desc for createdAt, asc otherwise). categoryId includes "
+                    + "the category's descendants.")
     @PreAuthorize("hasRole('SUPERADMIN') or hasAuthority('product:read') or @rbacPolicy.legacyAdmin()")
     @GetMapping("/page")
     public ResponseEntity<ApiResponse<com.buyology.ecommerce.common.response.PageResponse<ProductResponse>>> getAllProductsPaged(
             @RequestParam String lang,
             @RequestParam(required = false) String search,
             @RequestParam(required = false) String status,
+            @RequestParam(required = false) UUID categoryId,
+            @RequestParam(required = false) String sort,
+            @RequestParam(required = false) String dir,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
-        return productService.getAllProductsAdminPaged(lang, search, status, page, size);
+        return productService.getAllProductsAdminPaged(lang, search, status, categoryId, sort, dir, page, size);
+    }
+
+    @Operation(summary = "Products and variants already using a SKU (exact, case-insensitive, trash included)",
+            description = "For the product form's live \"item code already exists\" warning. Pass "
+                    + "excludeProductId when editing so the product's own SKUs are not reported.")
+    @PreAuthorize("hasRole('SUPERADMIN') or hasAuthority('product:read') or @rbacPolicy.legacyAdmin()")
+    @GetMapping("/sku-lookup")
+    public ResponseEntity<ApiResponse<List<SkuLookupResult>>> skuLookup(
+            @RequestParam(required = false) String sku,
+            @RequestParam(defaultValue = "EN") String lang,
+            @RequestParam(required = false) UUID excludeProductId) {
+        return ApiResponse.success(skuLookupService.lookup(sku, lang, excludeProductId), "SKU lookup");
     }
 
     @Operation(summary = "Product status counts for the admin dashboard")
