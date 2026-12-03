@@ -67,6 +67,11 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
      * The admin order list. {@code createdFrom} (inclusive) and {@code createdBefore} (exclusive) bound
      * the order's creation time; the caller passes far-past/far-future instants for an open end, so
      * no temporal parameter is ever bound as NULL.
+     *
+     * <p>{@code q} is lower case and trimmed, or {@code ""} for no search (never NULL, for the same
+     * reason). It matches the start of the order id (the dashboard shows its first 8 characters as the
+     * order number), the recipient's name or phone on the order, and the customer's account name,
+     * sign-in email or profile phone — each as a substring, case ignored.
      */
     @Query("SELECT DISTINCT o FROM Order o JOIN o.items i " +
            "WHERE (:status IS NULL OR o.status = :status) " +
@@ -74,13 +79,26 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
            "AND (:storeId IS NULL OR i.storeId = :storeId) " +
            "AND (:supplierId IS NULL OR i.supplierId = :supplierId) " +
            "AND o.createdAt >= :createdFrom " +
-           "AND o.createdAt < :createdBefore")
+           "AND o.createdAt < :createdBefore " +
+           "AND (:q = '' " +
+           "     OR LOWER(CAST(o.id AS String)) LIKE CONCAT(:q, '%') " +
+           "     OR LOWER(CONCAT(COALESCE(o.recipientFirstName, ''), ' ', COALESCE(o.recipientLastName, ''))) " +
+           "          LIKE CONCAT('%', :q, '%') " +
+           "     OR COALESCE(o.recipientPhone, '') LIKE CONCAT('%', :q, '%') " +
+           "     OR EXISTS (SELECT 1 FROM Users u WHERE u.id = o.userId " +
+           "                AND LOWER(CONCAT(COALESCE(u.firstName, ''), ' ', COALESCE(u.lastName, ''))) " +
+           "                    LIKE CONCAT('%', :q, '%')) " +
+           "     OR EXISTS (SELECT 1 FROM AuthCredentials c WHERE c.userId = o.userId " +
+           "                AND LOWER(c.email) LIKE CONCAT('%', :q, '%')) " +
+           "     OR EXISTS (SELECT 1 FROM UserProfiles up WHERE up.user.id = o.userId " +
+           "                AND up.phoneNumber LIKE CONCAT('%', :q, '%')))")
     Page<Order> findAllWithFilters(@Param("status") OrderStatus status,
                                    @Param("deliveryMethod") DeliveryMethod deliveryMethod,
                                    @Param("storeId") UUID storeId,
                                    @Param("supplierId") UUID supplierId,
                                    @Param("createdFrom") Instant createdFrom,
                                    @Param("createdBefore") Instant createdBefore,
+                                   @Param("q") String q,
                                    Pageable pageable);
 
     /** Orders that contain at least one item belonging to the given supplier. */

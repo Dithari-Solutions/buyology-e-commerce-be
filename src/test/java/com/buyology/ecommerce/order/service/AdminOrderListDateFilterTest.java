@@ -23,7 +23,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-/** The admin order list's creation-date filter: whole UTC days, both ends inclusive, either end open. */
+/**
+ * The admin order list's creation-date filter (whole UTC days, both ends inclusive, either end open)
+ * and its search term.
+ */
 class AdminOrderListDateFilterTest {
 
     private final Object[] mocks;
@@ -45,8 +48,8 @@ class AdminOrderListDateFilterTest {
             throw new IllegalStateException(e);
         }
         orderRepo = firstOfType(OrderRepository.class);
-        when(orderRepo.findAllWithFilters(any(), any(), any(), any(), any(), any(), any(Pageable.class)))
-                .thenAnswer(inv -> new PageImpl<>(List.of(), inv.getArgument(6, Pageable.class), 0));
+        when(orderRepo.findAllWithFilters(any(), any(), any(), any(), any(), any(), any(), any(Pageable.class)))
+                .thenAnswer(inv -> new PageImpl<>(List.of(), inv.getArgument(7, Pageable.class), 0));
     }
 
     @SuppressWarnings("unchecked")
@@ -67,7 +70,7 @@ class AdminOrderListDateFilterTest {
         ArgumentCaptor<Pageable> pageable = ArgumentCaptor.forClass(Pageable.class);
         verify(orderRepo).findAllWithFilters(eq(OrderStatus.PAID), isNull(), eq(store), isNull(),
                 eq(Instant.parse("2026-11-01T00:00:00Z")), eq(Instant.parse("2026-12-01T00:00:00Z")),
-                pageable.capture());
+                eq(""), pageable.capture());
         assertEquals(Sort.Direction.DESC, pageable.getValue().getSort().getOrderFor("createdAt").getDirection(),
                 "still newest first");
     }
@@ -77,18 +80,18 @@ class AdminOrderListDateFilterTest {
         service.listAllOrders(null, null, null, null, 0, 20);
 
         verify(orderRepo).findAllWithFilters(isNull(), isNull(), isNull(), isNull(),
-                eq(OrderService.ORDERS_OPEN_START), eq(OrderService.ORDERS_OPEN_END), any(Pageable.class));
+                eq(OrderService.ORDERS_OPEN_START), eq(OrderService.ORDERS_OPEN_END), eq(""), any(Pageable.class));
     }
 
     @Test
     void eitherEndMayBeOpen() {
         service.listAllOrders(null, null, null, null, LocalDate.of(2026, 11, 1), null, 0, 20);
         verify(orderRepo).findAllWithFilters(isNull(), isNull(), isNull(), isNull(),
-                eq(Instant.parse("2026-11-01T00:00:00Z")), eq(OrderService.ORDERS_OPEN_END), any(Pageable.class));
+                eq(Instant.parse("2026-11-01T00:00:00Z")), eq(OrderService.ORDERS_OPEN_END), eq(""), any(Pageable.class));
 
         service.listAllOrders(null, null, null, null, null, LocalDate.of(2026, 11, 1), 0, 20);
         verify(orderRepo).findAllWithFilters(isNull(), isNull(), isNull(), isNull(),
-                eq(OrderService.ORDERS_OPEN_START), eq(Instant.parse("2026-11-02T00:00:00Z")), any(Pageable.class));
+                eq(OrderService.ORDERS_OPEN_START), eq(Instant.parse("2026-11-02T00:00:00Z")), eq(""), any(Pageable.class));
     }
 
     @Test
@@ -96,5 +99,23 @@ class AdminOrderListDateFilterTest {
         assertThrows(IllegalArgumentException.class, () -> service.listAllOrders(null, null, null, null,
                 LocalDate.of(2026, 11, 2), LocalDate.of(2026, 11, 1), 0, 20));
         verifyNoInteractions(orderRepo);
+    }
+
+    @Test
+    void searchIsPassedTrimmedAndLowerCase() {
+        service.listAllOrders(null, null, null, null, null, null, "  Omar   HADDAD ", 0, 20);
+        verify(orderRepo).findAllWithFilters(isNull(), isNull(), isNull(), isNull(),
+                eq(OrderService.ORDERS_OPEN_START), eq(OrderService.ORDERS_OPEN_END), eq("omar haddad"),
+                any(Pageable.class));
+    }
+
+    @Test
+    void searchTermRules() {
+        assertEquals("", OrderService.orderSearchTerm(null), "no search");
+        assertEquals("", OrderService.orderSearchTerm("   "), "blank is no search");
+        assertEquals("a1b2c3d4", OrderService.orderSearchTerm("#A1B2C3D4"), "order number as the dashboard prints it");
+        assertEquals("a1b2", OrderService.orderSearchTerm("# a1b2"));
+        assertEquals("first_last@example.com", OrderService.orderSearchTerm("First_Last@Example.com"), "emails kept as typed");
+        assertEquals(100, OrderService.orderSearchTerm("x".repeat(500)).length(), "capped");
     }
 }

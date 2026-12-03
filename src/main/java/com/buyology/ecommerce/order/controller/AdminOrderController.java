@@ -34,8 +34,9 @@ public class AdminOrderController {
     }
 
     /**
-     * List all orders with optional filtering by status, delivery method, store, supplier and
-     * creation date ({@code from}/{@code to}: YYYY-MM-DD, inclusive, UTC days).
+     * List all orders with optional filtering by status, delivery method, store, supplier,
+     * creation date ({@code from}/{@code to}: YYYY-MM-DD, inclusive, UTC days) and a search
+     * ({@code search}: order number, customer or recipient name, email or phone).
      */
     @GetMapping
     @PreAuthorize("hasRole('SUPERADMIN') or hasAuthority('order:read') or @rbacPolicy.legacyAdmin()")
@@ -50,10 +51,11 @@ public class AdminOrderController {
             @RequestParam(required = false)
             @org.springframework.format.annotation.DateTimeFormat(
                     iso = org.springframework.format.annotation.DateTimeFormat.ISO.DATE) java.time.LocalDate to,
+            @RequestParam(required = false) String search,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
         return ApiResponse.success(
-                orderService.listAllOrders(status, deliveryMethod, storeId, supplierId, from, to, page, size),
+                orderService.listAllOrders(status, deliveryMethod, storeId, supplierId, from, to, search, page, size),
                 "Orders fetched successfully");
     }
 

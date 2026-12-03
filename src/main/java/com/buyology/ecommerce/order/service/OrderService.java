@@ -2033,7 +2033,28 @@ public class OrderService {
 
     public Page<OrderSummaryResponse> listAllOrders(OrderStatus status, DeliveryMethod deliveryMethod,
                                                      UUID storeId, UUID supplierId, int page, int size) {
-        return listAllOrders(status, deliveryMethod, storeId, supplierId, null, null, page, size);
+        return listAllOrders(status, deliveryMethod, storeId, supplierId, null, null, null, page, size);
+    }
+
+    /** {@link #listAllOrders(OrderStatus, DeliveryMethod, UUID, UUID, java.time.LocalDate, java.time.LocalDate, String, int, int)} without a search. */
+    public Page<OrderSummaryResponse> listAllOrders(OrderStatus status, DeliveryMethod deliveryMethod,
+                                                     UUID storeId, UUID supplierId,
+                                                     java.time.LocalDate from, java.time.LocalDate to,
+                                                     int page, int size) {
+        return listAllOrders(status, deliveryMethod, storeId, supplierId, from, to, null, page, size);
+    }
+
+    /**
+     * The search as the order list query takes it: trimmed, lower case, inner runs of spaces made one,
+     * a leading "#" (as the dashboard prints order numbers) dropped; {@code ""} for no search. Capped at
+     * 100 characters. LIKE's {@code _} and {@code %} are left in: they only widen the match a little
+     * (an {@code _} still matches itself), and removing them would break emails like first_last@….
+     */
+    static String orderSearchTerm(String search) {
+        if (search == null) return "";
+        String q = search.trim().replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
+        if (q.startsWith("#")) q = q.substring(1).trim();
+        return q.length() > 100 ? q.substring(0, 100) : q;
     }
 
     /** Stand-ins for an open end of the admin list's date window (older/newer than any order). */
@@ -2046,6 +2067,10 @@ public class OrderService {
      * <p>{@code from}/{@code to} filter on the order's creation time as whole UTC days, both inclusive —
      * the same days the revenue and sales reports use. Either may be null for an open end.
      *
+     * <p>{@code search} matches the order number (the start of the order id, with or without "#"),
+     * the recipient's name or phone, and the customer's name, email or phone; see
+     * {@link OrderRepository#findAllWithFilters}.
+     *
      * <p>Not scoped to the caller: whoever passes the endpoint's guard sees every store's orders unless
      * {@code storeId} is given.
      *
@@ -2054,7 +2079,7 @@ public class OrderService {
     public Page<OrderSummaryResponse> listAllOrders(OrderStatus status, DeliveryMethod deliveryMethod,
                                                      UUID storeId, UUID supplierId,
                                                      java.time.LocalDate from, java.time.LocalDate to,
-                                                     int page, int size) {
+                                                     String search, int page, int size) {
         if (from != null && to != null && from.isAfter(to)) {
             throw new IllegalArgumentException("from must not be after to");
         }
@@ -2064,7 +2089,8 @@ public class OrderService {
                 ? to.plusDays(1).atStartOfDay(java.time.ZoneOffset.UTC).toInstant() : ORDERS_OPEN_END;
         PageRequest pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
         return toSummaryPage(orderRepo.findAllWithFilters(
-                status, deliveryMethod, storeId, supplierId, createdFrom, createdBefore, pageable));
+                status, deliveryMethod, storeId, supplierId, createdFrom, createdBefore,
+                orderSearchTerm(search), pageable));
     }
 
     /** Orders containing the given supplier's items — for the supplier portal orders view. */

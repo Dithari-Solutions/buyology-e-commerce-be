@@ -177,7 +177,15 @@ class ProductSalesQueryIT {
     // ── The admin order list's date window ───────────────────────────────────
 
     private List<UUID> listed(Instant from, Instant before) {
-        Page<Order> page = orders.findAllWithFilters(null, null, null, null, from, before,
+        Page<Order> page = orders.findAllWithFilters(null, null, null, null, from, before, "",
+                PageRequest.of(0, 50, Sort.by(Sort.Direction.DESC, "createdAt")));
+        return page.getContent().stream().map(Order::getId).toList();
+    }
+
+    /** The order list with a search term already normalised as OrderService passes it (lower case). */
+    private List<UUID> searched(String q) {
+        Page<Order> page = orders.findAllWithFilters(null, null, null, null,
+                Instant.parse("1970-01-01T00:00:00Z"), Instant.parse("9999-01-01T00:00:00Z"), q,
                 PageRequest.of(0, 50, Sort.by(Sort.Direction.DESC, "createdAt")));
         return page.getContent().stream().map(Order::getId).toList();
     }
@@ -191,5 +199,20 @@ class ProductSalesQueryIT {
     @Test
     void anOpenWindowListsEveryOrderButTheTrashedOne() {
         assertEquals(8, listed(Instant.parse("1970-01-01T00:00:00Z"), Instant.parse("9999-01-01T00:00:00Z")).size());
+    }
+
+    @Test
+    void theSearchFindsAnOrderByItsNumberOrItsRecipient() {
+        em.createNativeQuery("UPDATE orders SET recipient_first_name = 'Omar', recipient_last_name = 'Haddad', "
+                        + "recipient_phone = '+971501234567' WHERE id = :id")
+                .setParameter("id", o2.getId())
+                .executeUpdate();
+        em.clear();
+
+        assertEquals(List.of(o2.getId()), searched("omar haddad"), "full name, any case");
+        assertEquals(List.of(o2.getId()), searched("hadd"), "part of a name");
+        assertEquals(List.of(o2.getId()), searched("0123456"), "part of the phone");
+        assertEquals(List.of(o2.getId()), searched(o2.getId().toString().substring(0, 8)), "the order number");
+        assertEquals(List.of(), searched("nobody"));
     }
 }
