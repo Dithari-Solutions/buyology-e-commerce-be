@@ -1,7 +1,9 @@
 package com.buyology.ecommerce.cart.repository;
 
 import com.buyology.ecommerce.order.repository.OrderItemRepository;
+import com.buyology.ecommerce.order.repository.OrderRepository;
 import com.buyology.ecommerce.product.repository.ProductRepository;
+import com.buyology.ecommerce.product.repository.ProductVariantRepository;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EntityManagerFactory;
 import jakarta.persistence.TransactionRequiredException;
@@ -62,11 +64,18 @@ class RepositoryQueryParsingTest {
     }
 
     private static void assertParses(Class<?> repository, String methodName) {
+        assertParses(methodName, query(repository, methodName).value());
+    }
+
+    private static Query query(Class<?> repository, String methodName) {
         Method method = Arrays.stream(repository.getMethods())
                 .filter(candidate -> candidate.getName().equals(methodName))
                 .findFirst()
                 .orElseThrow();
-        String query = method.getAnnotation(Query.class).value();
+        return method.getAnnotation(Query.class);
+    }
+
+    private static void assertParses(String methodName, String query) {
         assertDoesNotThrow(() -> {
             try (var session = factory.openSession()) {
                 session.createQuery(query, Object.class);
@@ -87,6 +96,24 @@ class RepositoryQueryParsingTest {
     @Test
     void thePayoutQueryParses() {
         assertParses(OrderItemRepository.class, "findPayoutEligibleBySupplierId");
+    }
+
+    @Test
+    void theAdminProductListQueryAndItsCountParse() {
+        Query sorted = query(ProductRepository.class, "searchAdminSorted");
+        assertParses("searchAdminSorted", sorted.value());
+        assertParses("searchAdminSorted count", sorted.countQuery());
+    }
+
+    @Test
+    void theSkuLookupQueriesParse() {
+        assertParses(ProductRepository.class, "findAllBySkuIgnoreCase");
+        assertParses(ProductVariantRepository.class, "findAllBySkuIgnoreCaseWithProduct");
+    }
+
+    @Test
+    void theAdminOrderListQueryParses() {
+        assertParses(OrderRepository.class, "findAllWithFilters");
     }
 
     // ── Proof that the above can fail ─────────────────────────────────────────
@@ -117,7 +144,8 @@ class RepositoryQueryParsingTest {
             entityManagerFactoryRef = "offlineModel", transactionManagerRef = "offlineTransactions")
     static class RepositoryWiring {
 
-        @Bean
+        // Shared with the parsing tests: closing this context must not close the factory under them.
+        @Bean(destroyMethod = "")
         EntityManagerFactory offlineModel() {
             return factory;
         }
