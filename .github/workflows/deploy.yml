@@ -417,11 +417,14 @@ jobs:
             fi
             cp incoming/docker-compose.app.yml docker-compose.app.yml
 
-            # ── Readiness probe (at least 190s) ────────────────────────────────
+            # ── Readiness probe (at least 340s) ────────────────────────────────
+            # 190s was enough until 2026-12-03, when web-app-1 took over three minutes to
+            # start twice (runs 47112224179 and 47116085543) and was rolled back while still
+            # starting. Deploy and rollback together stay inside command_timeout (15m).
             wait_until_healthy() {
               sleep 40
               echo "Waiting for app readiness on ${{ matrix.name }}..."
-              for i in $(seq 1 30); do
+              for i in $(seq 1 60); do
                 # The app publishes 8080 on its WireGuard IP only (not localhost),
                 # so probe that address — same endpoint HAProxy will health-check.
                 HTTP=$(curl -s --max-time 5 -o /dev/null -w "%{http_code}" "http://${WG_BIND_IP}:8080/actuator/health" || true)
@@ -429,7 +432,7 @@ jobs:
                   echo "  ${{ matrix.name }} healthy (HTTP 200)."
                   return 0
                 fi
-                echo "  attempt $i/30: HTTP $HTTP"
+                echo "  attempt $i/60: HTTP $HTTP"
                 sleep 5
               done
               return 1
