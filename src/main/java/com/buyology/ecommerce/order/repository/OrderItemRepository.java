@@ -122,6 +122,55 @@ public interface OrderItemRepository extends JpaRepository<OrderItem, UUID> {
             @Param("from") Instant from,
             @Param("to") Instant to);
 
+    // ── Sales per product (admin "Sales & Orders") ───────────────────────────
+    // The same sale-counting rules as the revenue queries above, line for line: the order's status
+    // NOT IN (PENDING_PAYMENT, CANCELLED, FAILED), the order not trashed, the window on the order
+    // item's created_at, the optional store filter on the item's store. Unlike the platform report it
+    // is NOT limited to supplier_id IS NULL: this is a per-product view of everything sold, the
+    // supplier products included. Gross line totals, in the order's own currency (one row per
+    // currency, converted in Java exactly as RevenueService does); refunds are not netted here.
+
+    /**
+     * [product_id, currency, product_sku, units, orders, revenue] per product and order currency. The id
+     * comes back as text (like platformOrderRows' order id) so its Java type never depends on the driver.
+     */
+    @Query(value = """
+            SELECT CAST(oi.product_id AS text) AS product_id,
+                   o.currency AS currency,
+                   MAX(oi.product_sku) AS product_sku,
+                   COALESCE(SUM(oi.quantity), 0) AS units,
+                   COUNT(DISTINCT oi.order_id) AS orders,
+                   COALESCE(SUM(oi.total_price), 0) AS revenue
+            FROM order_items oi
+            JOIN orders o ON o.id = oi.order_id
+            WHERE oi.created_at >= :from
+              AND oi.created_at < :to
+              AND o.status NOT IN ('PENDING_PAYMENT', 'CANCELLED', 'FAILED')
+              AND o.deleted_at IS NULL
+              AND (CAST(:storeId AS uuid) IS NULL OR oi.store_id = CAST(:storeId AS uuid))
+            GROUP BY oi.product_id, o.currency
+            """, nativeQuery = true)
+    List<Object[]> productSalesTotals(
+            @Param("from") Instant from,
+            @Param("to") Instant to,
+            @Param("storeId") String storeId);
+
+    /** Distinct orders behind {@link #productSalesTotals} — an order with two products counts once. */
+    @Query(value = """
+            SELECT COUNT(DISTINCT oi.order_id)
+            FROM order_items oi
+            JOIN orders o ON o.id = oi.order_id
+            WHERE oi.created_at >= :from
+              AND oi.created_at < :to
+              AND o.status NOT IN ('PENDING_PAYMENT', 'CANCELLED', 'FAILED')
+              AND o.deleted_at IS NULL
+              AND (CAST(:storeId AS uuid) IS NULL OR oi.store_id = CAST(:storeId AS uuid))
+            """, nativeQuery = true)
+    long countSalesOrders(
+            @Param("from") Instant from,
+            @Param("to") Instant to,
+            @Param("storeId") String storeId);
+
     // ── Refunds netted against revenue ───────────────────────────────────────
     // Refunds are counted from payment_refunds with status='SUCCESS' (money actually
     // returned via Paymob). This captures BOTH customer refund requests AND order-
