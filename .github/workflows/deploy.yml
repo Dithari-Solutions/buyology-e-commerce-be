@@ -60,13 +60,28 @@ jobs:
       - name: Run unit + integration tests
         env:
           TESTCONTAINERS_RYUK_DISABLED: "true"
-        run: ./mvnw -B test -Dtest='*Test,*IT' -DfailIfNoTests=false
+        run: |
+          # Maven's first downloads on a fresh runner have failed within a second, before anything
+          # compiled (runs 46978394123 and 47115570621). Fetch Maven and the dependencies first,
+          # up to three times, so one bad download does not fail the run; the tests then start
+          # with them in place.
+          for attempt in 1 2 3; do
+            if ./mvnw -B -q dependency:resolve dependency:resolve-plugins > mvn-resolve.log 2>&1; then
+              break
+            fi
+            echo "Dependency download failed (attempt $attempt of 3):"
+            tail -n 20 mvn-resolve.log
+            if [ "$attempt" -lt 3 ]; then sleep 20; fi
+          done
+          set -o pipefail
+          ./mvnw -B test -Dtest='*Test,*IT' -DfailIfNoTests=false 2>&1 | tee mvn-test.log
 
       # Job logs open only for people signed in with access to this repository; annotations show on
-      # the run's Summary page. On a test failure this names each failing test there, with its reason.
+      # the run's Summary page. On a test failure this names each failing test there, with its reason,
+      # and when no test ran, the end of Maven's output.
       - name: List failing tests
         if: failure()
-        run: python3 .github/scripts/failing_tests.py target/surefire-reports
+        run: python3 .github/scripts/failing_tests.py target/surefire-reports mvn-test.log mvn-resolve.log
 
   # ── Job 1: Build JAR, build & push Docker image (once) ─────────────────────
   build-and-push:

@@ -4,7 +4,9 @@ Job logs are visible only to people signed in with access to this repository, wh
 show on the run's Summary page (and through the check-runs API) to anyone who can see the run.
 The deploy workflow runs this after the test step fails:
 
-    python3 .github/scripts/failing_tests.py target/surefire-reports
+    python3 .github/scripts/failing_tests.py target/surefire-reports [maven log ...]
+
+When no report exists, the end of the first Maven log given is shown instead.
 
 It reads the Surefire XML reports and prints one ::error per failing test, with the assertion
 message and the deepest "Caused by:" lines (where a failed Spring context or migration shows its
@@ -49,11 +51,27 @@ def failures(report_dir):
     return found
 
 
+def log_tail(paths, lines=25):
+    """The last lines of the first Maven log that exists and has content, for a run with no reports."""
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as log:
+                tail = [line.rstrip() for line in log.readlines()[-lines:]]
+        except OSError:
+            continue
+        if any(tail):
+            return path, "\n".join(tail)[-3000:]
+    return None, ""
+
+
 def main():
     report_dir = sys.argv[1] if len(sys.argv) > 1 else "target/surefire-reports"
     if not glob.glob(os.path.join(report_dir, "TEST-*.xml")):
         print(f"::error title=No test reports::No Surefire reports in {escape_data(report_dir)}: "
               "the build stopped before the tests ran (compilation or dependency resolution).")
+        path, tail = log_tail(sys.argv[2:])
+        if path:
+            print(f"::error title={escape_property('End of ' + path)}::{escape_data(tail)}")
         return
     found = failures(report_dir)
     print(f"{len(found)} failing tests")
