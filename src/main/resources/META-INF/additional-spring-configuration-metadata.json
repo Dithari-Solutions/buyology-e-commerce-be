@@ -228,6 +228,60 @@
       "type": "java.lang.Long",
       "description": "Interval in milliseconds between outbox publisher job runs — polls for PENDING events and publishes them to RabbitMQ.",
       "defaultValue": 5000
+    },
+    {
+      "name": "app.catalogue-cache.soft-ttl-seconds",
+      "type": "java.lang.Long",
+      "description": "Catalogue cache: how long an entry is served as-is while the catalogue version is unchanged; past it the entry is served stale once and reloaded in the background. Clamped to the hard TTL.",
+      "defaultValue": 600
+    },
+    {
+      "name": "app.catalogue-cache.hard-ttl-seconds",
+      "type": "java.lang.Long",
+      "description": "Catalogue cache: no entry older than this is ever served, stale or not.",
+      "defaultValue": 1800
+    },
+    {
+      "name": "app.catalogue-cache.max-entries",
+      "type": "java.lang.Integer",
+      "description": "Catalogue cache: entry budget per replica.",
+      "defaultValue": 1024
+    },
+    {
+      "name": "app.catalogue-cache.max-total-bytes",
+      "type": "java.lang.Long",
+      "description": "Catalogue cache: byte budget per replica across all entries.",
+      "defaultValue": 67108864
+    },
+    {
+      "name": "app.catalogue-cache.stock-bump-delay-seconds",
+      "type": "java.lang.Long",
+      "description": "Catalogue cache: how long a stock-only change (an order, a cancellation) may wait before it bumps the catalogue version, so a run of orders is one invalidation.",
+      "defaultValue": 15
+    },
+    {
+      "name": "app.catalogue-cache.refresh-threads",
+      "type": "java.lang.Integer",
+      "description": "Catalogue cache: concurrent background reloads per replica.",
+      "defaultValue": 3
+    },
+    {
+      "name": "app.catalogue-cache.refresh-ahead-keys",
+      "type": "java.lang.Integer",
+      "description": "Catalogue cache: how many of the hottest pages are reloaded right after the catalogue version changes.",
+      "defaultValue": 48
+    },
+    {
+      "name": "app.catalogue-cache.warmup-keys",
+      "type": "java.lang.Integer",
+      "description": "Catalogue cache: how many of the hottest pages a starting replica loads.",
+      "defaultValue": 48
+    },
+    {
+      "name": "app.catalogue-cache.warmup-hold-seconds",
+      "type": "java.lang.Long",
+      "description": "Catalogue cache: how long a starting replica may report itself out of service while it warms, and only when another replica is serving. 0 disables the hold.",
+      "defaultValue": 45
     }
   ]
 }

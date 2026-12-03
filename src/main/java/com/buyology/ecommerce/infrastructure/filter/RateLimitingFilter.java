@@ -20,6 +20,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
+import com.buyology.ecommerce.infrastructure.catalogue.CatalogueRefreshAuth;
 import com.buyology.ecommerce.infrastructure.web.ClientIpResolver;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.http.HttpStatus;
@@ -120,6 +121,17 @@ public class RateLimitingFilter extends OncePerRequestFilter {
     }
 
     /**
+     * Recognises this replica's own catalogue reloads, which are not visitors and must not spend the
+     * shared PUBLIC budget. Optional, so tests and slices without the catalogue cache still build this.
+     */
+    private volatile CatalogueRefreshAuth catalogueRefreshAuth;
+
+    @Autowired(required = false)
+    public void setCatalogueRefreshAuth(CatalogueRefreshAuth catalogueRefreshAuth) {
+        this.catalogueRefreshAuth = catalogueRefreshAuth;
+    }
+
+    /**
      * The bucket shape for a tier, applying an environment override where one is configured.
      * Anything without an override uses the tier's own constant, so a bad value can only affect the
      * tier it was set for — and the credential tiers (AUTH_SENSITIVE, AUTH_GENERAL) deliberately
@@ -152,7 +164,7 @@ public class RateLimitingFilter extends OncePerRequestFilter {
                                     FilterChain filterChain) throws ServletException, IOException {
         String path = routingPath(request);
 
-        if (isExcluded(path) || bypassesThrottle(request, path)) {
+        if (isExcluded(path) || bypassesThrottle(request, path) || isCatalogueReload(request)) {
             filterChain.doFilter(request, response);
             return;
         }
@@ -321,8 +333,25 @@ public class RateLimitingFilter extends OncePerRequestFilter {
                 rateLimitBypassKey.getBytes(StandardCharsets.UTF_8));
     }
 
+    /**
+     * A background reload this replica sent itself: the secret header AND a loopback socket, both
+     * checked by {@link CatalogueRefreshAuth}. Never true for a request from outside the container.
+     */
+    private boolean isCatalogueReload(HttpServletRequest request) {
+        CatalogueRefreshAuth auth = catalogueRefreshAuth;
+        try {
+            return auth != null && auth.isInternalRefresh(request);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     private boolean isExcluded(String path) {
-        return path.startsWith("/v3/api-docs")
+        // The catalogue version is polled by every open storefront tab, costs a memory read, and
+        // behind the proxy every visitor shares one PUBLIC bucket: throttling it would only turn
+        // polls into 429s that look like a change to nobody and a failure to the website.
+        return path.equals("/api/catalogue/version")
+                || path.startsWith("/v3/api-docs")
                 || path.startsWith("/swagger-ui")
                 || path.startsWith("/webjars")
                 || path.startsWith("/css/")

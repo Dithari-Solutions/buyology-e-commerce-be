@@ -1,9 +1,14 @@
 package com.buyology.ecommerce.infrastructure.external;
 
+import com.buyology.ecommerce.infrastructure.catalogue.CatalogueVersionService;
+import com.buyology.ecommerce.infrastructure.catalogue.RedisCatalogueVersionStore;
 import com.buyology.ecommerce.infrastructure.config.ContaboProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 import software.amazon.awssdk.core.sync.RequestBody;
@@ -15,6 +20,7 @@ import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignReques
 import software.amazon.awssdk.services.s3.presigner.model.PutObjectPresignRequest;
 
 import java.io.IOException;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -22,7 +28,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Service
@@ -75,41 +80,77 @@ public class ContaboObjectService {
             Map.entry("bmp", "image/bmp"), Map.entry("tif", "image/tiff"), Map.entry("tiff", "image/tiff"),
             Map.entry("pdf", "application/pdf"));
 
-    // Presigned GET URLs are signed with the current timestamp, so a fresh call
-    // produces a DIFFERENT URL for the same object every time — which busts the
-    // browser's image cache on every page load. We sign once and reuse the same
-    // URL for a window comfortably shorter than the signature validity, so the
-    // URL stays byte-identical across requests and the browser can cache the
-    // image. The signed request also carries Cache-Control so the bytes are
-    // actually cached client-side.
-    private static final Duration PRESIGN_SIGNATURE_TTL = Duration.ofHours(6);
-    private static final Duration PRESIGN_CACHE_TTL = Duration.ofHours(4);
-    private static final String IMAGE_CACHE_CONTROL =
-            "public, max-age=" + Duration.ofHours(6).toSeconds();
+    /**
+     * Stable image URLs.
+     *
+     * <p>Everything between the object store and the screen (browser, Cloudflare, the website's
+     * image optimiser) keys on the full URL, signature included. A URL that changes is a fresh
+     * download and a fresh encode, so a public image's URL is held identical for as long as SigV4
+     * allows, on every replica, without the replicas having to agree through anything:
+     * <ul>
+     *   <li>Each key has its own fixed {@link #REUSE_WINDOW} of six days, offset by a hash of the key
+     *       so the catalogue's URLs do not all turn over in the same second.</li>
+     *   <li>Its URL is signed AS IF at the window's start ({@link StableUrlSigner}), for the SigV4
+     *       maximum of seven days. Every replica computes the same instant, so every replica produces
+     *       the same URL, byte for byte, with Redis or without it. It is handed out until the window
+     *       ends, when it still has a day to run, which covers a page rendered just before.</li>
+     *   <li>When the object at a key is replaced or deleted, the key gets a REVISION, the moment of
+     *       the change, kept in Redis ({@link #REVISION_PREFIX}) until its window ends. A URL is signed
+     *       at the later of window start and revision, so the new picture has a new URL at once and no
+     *       cache anywhere can answer it with the old bytes. Writing a revision also bumps a shared
+     *       counter ({@link RedisCatalogueVersionStore#IMAGE_EPOCH_KEY}) that every replica reads
+     *       each second with the catalogue version, and on which they drop the URLs they hold.</li>
+     * </ul>
+     * A URL's bytes therefore never change, which is what makes {@link #IMAGE_CACHE_CONTROL} safe.
+     */
+    static final Duration REUSE_WINDOW = Duration.ofDays(6);
+    static final Duration SIGNATURE_VALIDITY = StableUrlSigner.MAX_VALIDITY;
+    /**
+     * Served with every public image (baked into the signed URL as response-cache-control).
+     *
+     * <p>Seven days, the most a URL can live, and immutable, because the bytes at a URL never change:
+     * a replaced picture gets a new URL (see above), and a URL is retired within six days anyway.
+     * It was six hours, matching a six-hour signature, which made every browser re-download every
+     * product photo each time it came back after a few hours. The cost: a deleted image stays in
+     * browsers and at the edge for up to a week after it disappears from every page. Removing one for
+     * legal reasons needs a Cloudflare purge of its URL, as it did for the six hours before.
+     */
+    static final String IMAGE_CACHE_CONTROL =
+            "public, max-age=" + Duration.ofDays(7).toSeconds() + ", immutable";
     private static final int PRESIGN_CACHE_MAX_ENTRIES = 20_000;
+    /** Per-key revision markers. v2: the v1 entries held whole URLs and simply expire unused. */
+    static final String REVISION_PREFIX = "img:rev:v2:";
+    /** The previous scheme's shared URLs, still read by a replica on the old build during a deploy. */
+    private static final String LEGACY_PRESIGN_PREFIX = "img:presign:v1:";
+    /**
+     * How long a URL is held without word from Redis: if it is down, another replica's replacement
+     * of a picture cannot be heard, so the URL is looked at again soon rather than for days.
+     */
+    private static final Duration UNSYNCED_REUSE = Duration.ofMinutes(5);
+    /** Signing never claims a time further ahead than this, whatever a revision says. */
+    private static final long MAX_FUTURE_SECONDS = 300;
 
     /**
-     * Shared presign cache, so every host signs a product image to the SAME url.
-     *
-     * <p>The in-memory cache below keeps a url stable on ONE host, which is all it can do.
-     * We run two, and the load balancer alternates between them, so the same photo was being
-     * handed out under two different signatures — and everything downstream keys on the full
-     * url. Two browser cache entries, two Cloudflare entries, two image-optimizer encodes, for
-     * one photo. A restart re-signed everything and lost the lot again.
-     *
-     * <p>Redis makes the signature a shared decision instead of a per-host one: whoever signs
-     * first wins, everyone else serves the winner's url, and it survives a deploy. The version
-     * suffix is here so a change to how we sign can invalidate the old entries by rename.
+     * Records a revision: never earlier than one already recorded, and one second later when two
+     * changes land in the same second, so each replacement gets its own URL. Bumps the image epoch.
      */
-    private static final String PRESIGN_REDIS_PREFIX = "img:presign:v1:";
-    /** A url from Redis whose remaining lifetime we cannot read: hold it briefly, then re-ask. */
-    private static final Duration PRESIGN_UNKNOWN_TTL = Duration.ofMinutes(5);
+    private static final RedisScript<Long> REVISE = new DefaultRedisScript<>(
+            "local current = tonumber(redis.call('GET', KEYS[1]) or '0') "
+                    + "local revision = tonumber(ARGV[1]) "
+                    + "if current >= revision then revision = current + 1 end "
+                    + "redis.call('SET', KEYS[1], revision, 'EX', tonumber(ARGV[2])) "
+                    + "redis.call('INCR', KEYS[2]) "
+                    + "return revision",
+            Long.class);
 
     private static final Logger log = LoggerFactory.getLogger(ContaboObjectService.class);
 
-    private record CachedUrl(String url, Instant expiresAt) {}
+    /** A URL this replica hands out until {@code reuseUntil}, or until the image epoch moves. */
+    private record CachedUrl(String url, long reuseUntilMillis, long imageEpoch) {}
 
     private final Map<String, CachedUrl> presignedUrlCache = new ConcurrentHashMap<>();
+    /** This replica's own replacements, in epoch seconds: what it knows when Redis does not answer. */
+    private final Map<String, Long> localRevisions = new ConcurrentHashMap<>();
 
     private final S3Client s3Client;
     private final S3Presigner s3Presigner;
@@ -118,17 +159,36 @@ public class ContaboObjectService {
     private final ContaboProperties properties;
     private final WatermarkService watermarkService;
     private final StringRedisTemplate redis;
+    private final StableUrlSigner stableSigner;
+    private final Clock clock;
+    /** Optional: the shared image epoch, and catalogue bumps when a product picture changes. */
+    private volatile CatalogueVersionService catalogueVersions;
+    private volatile long lastRedisWarnMillis = Long.MIN_VALUE / 2;
 
+    @Autowired
     public ContaboObjectService(S3Client s3Client, S3Presigner s3Presigner,
                                 @Qualifier("cdnPresigner") S3Presigner cdnPresigner,
                                 ContaboProperties properties, WatermarkService watermarkService,
                                 StringRedisTemplate redis) {
+        this(s3Client, s3Presigner, cdnPresigner, properties, watermarkService, redis, Clock.systemUTC());
+    }
+
+    ContaboObjectService(S3Client s3Client, S3Presigner s3Presigner, S3Presigner cdnPresigner,
+                         ContaboProperties properties, WatermarkService watermarkService,
+                         StringRedisTemplate redis, Clock clock) {
         this.s3Client = s3Client;
         this.s3Presigner = s3Presigner;
         this.cdnPresigner = cdnPresigner;
         this.properties = properties;
         this.watermarkService = watermarkService;
         this.redis = redis;
+        this.clock = clock;
+        this.stableSigner = new StableUrlSigner(cdnPresigner, properties.getAccessKey(), properties.getSecretKey());
+    }
+
+    @Autowired(required = false)
+    public void setCatalogueVersions(CatalogueVersionService catalogueVersions) {
+        this.catalogueVersions = catalogueVersions;
     }
 
     /**
@@ -174,6 +234,8 @@ public class ContaboObjectService {
                     .build();
 
             s3Client.putObject(putObjectRequest, RequestBody.fromInputStream(file.getInputStream(), file.getSize()));
+            // Banners, stories and news come this way: replacing one at the same key must change its URL.
+            evictPresignedUrl(key);
 
             return key; // Return the KEY instead of the URL
         } catch (IOException e) {
@@ -400,64 +462,104 @@ public class ContaboObjectService {
             return presignPrivate(cleanKey);
         }
 
-        final String productKey = cleanKey;
-        final Instant now = Instant.now();
-
-        // Bound memory: sweep expired entries once the cache grows past the cap.
+        long now = clock.millis();
+        long epoch = imageEpoch();
         if (presignedUrlCache.size() > PRESIGN_CACHE_MAX_ENTRIES) {
-            presignedUrlCache.values().removeIf(c -> c.expiresAt().isBefore(now));
+            sweep(now, epoch);
         }
 
         // The in-memory copy is the fast path — a product list asks for fifty of these, and none
         // of them should cost a Redis round trip once this host has seen the key.
-        CachedUrl local = presignedUrlCache.get(productKey);
-        if (local != null && local.expiresAt().isAfter(now)) {
+        CachedUrl local = presignedUrlCache.get(cleanKey);
+        if (local != null && now < local.reuseUntilMillis() && local.imageEpoch() == epoch) {
             return local.url();
         }
 
         // Deliberately NOT inside compute(): that holds a bin lock, and this does network I/O.
-        // Two threads racing the same key is harmless — Redis settles which url they both use.
-        CachedUrl resolved = sharedPresign(productKey, now);
-        presignedUrlCache.put(productKey, resolved);
+        // Two threads racing the same key is harmless: both compute the same URL.
+        CachedUrl resolved = resolve(cleanKey, now, epoch);
+        presignedUrlCache.put(cleanKey, resolved);
         return resolved.url();
     }
 
-    /**
-     * The url for a product key, agreed across hosts through Redis.
-     *
-     * <p>Its local expiry tracks what Redis says is LEFT of the shared entry, not a fresh window —
-     * caching a url for four more hours when the shared copy expires in ten minutes would leave
-     * this host serving a signature the others have already rotated away from, and eventually one
-     * that has expired outright.
-     *
-     * <p>If Redis cannot be reached the image still loads: we sign locally and carry on. A cache
-     * being down is a performance problem, and must never become a broken-photo problem.
-     */
-    private CachedUrl sharedPresign(String productKey, Instant now) {
-        String redisKey = PRESIGN_REDIS_PREFIX + productKey;
-        try {
-            String shared = redis.opsForValue().get(redisKey);
-            if (shared != null) {
-                return new CachedUrl(shared, now.plus(remainingTtl(redisKey)));
-            }
+    /** The URL for a public key now: signed at its window's start, or at its revision if later. */
+    private CachedUrl resolve(String key, long nowMillis, long epoch) {
+        long nowSeconds = Math.floorDiv(nowMillis, 1000);
+        long windowStart = windowStart(key, nowSeconds);
+        long windowEnd = windowStart + REUSE_WINDOW.toSeconds();
 
-            String signed = presignGet(productKey, IMAGE_CACHE_CONTROL, PRESIGN_SIGNATURE_TTL);
-            // setIfAbsent, not set: if another host signed this key a moment ago, its url is
-            // already in browsers and CDN caches. Ours would be a second one for the same photo.
-            Boolean won = redis.opsForValue().setIfAbsent(redisKey, signed, PRESIGN_CACHE_TTL);
-            if (Boolean.FALSE.equals(won)) {
-                String winner = redis.opsForValue().get(redisKey);
-                if (winner != null) {
-                    return new CachedUrl(winner, now.plus(remainingTtl(redisKey)));
-                }
-            }
-            return new CachedUrl(signed, now.plus(PRESIGN_CACHE_TTL));
+        boolean heardRedis = true;
+        Long shared = null;
+        try {
+            String value = redis.opsForValue().get(REVISION_PREFIX + key);
+            shared = value == null ? null : Long.valueOf(value);
         } catch (RuntimeException redisUnavailable) {
-            log.warn("Presign cache unreachable, signing {} locally: {}", productKey,
-                    redisUnavailable.toString());
-            return new CachedUrl(presignGet(productKey, IMAGE_CACHE_CONTROL, PRESIGN_SIGNATURE_TTL),
-                    now.plus(PRESIGN_CACHE_TTL));
+            heardRedis = false;
+            warnRedis("read the image revision of " + key, redisUnavailable);
         }
+        long signedAt = windowStart;
+        for (Long revision : new Long[]{shared, localRevisions.get(key)}) {
+            if (revision != null && revision > signedAt && revision <= nowSeconds + MAX_FUTURE_SECONDS) {
+                signedAt = revision;
+            }
+        }
+
+        long reuseUntil = windowEnd * 1000;
+        CatalogueVersionService versions = catalogueVersions;
+        if (!heardRedis || versions == null || !versions.isTrusted()) {
+            // Without the epoch, another replica's replacement would go unheard: look again soon.
+            reuseUntil = Math.min(reuseUntil, nowMillis + UNSYNCED_REUSE.toMillis());
+        }
+        return new CachedUrl(signPublic(key, Instant.ofEpochSecond(signedAt)), reuseUntil, epoch);
+    }
+
+    /**
+     * The start of the key's current reuse window, in epoch seconds. Windows are a fixed grid offset
+     * per key by its hash; String.hashCode is specified, so every JVM agrees.
+     */
+    static long windowStart(String key, long nowSeconds) {
+        long window = REUSE_WINDOW.toSeconds();
+        long offset = Math.floorMod(key.hashCode(), window);
+        return nowSeconds - Math.floorMod(nowSeconds - offset, window);
+    }
+
+    /** Signs a public image deterministically; the presigner's own URL if that is not possible. */
+    private String signPublic(String key, Instant signedAt) {
+        GetObjectRequest request = GetObjectRequest.builder()
+                .bucket(properties.getBucketName())
+                .key(key)
+                .responseCacheControl(IMAGE_CACHE_CONTROL)
+                .build();
+        try {
+            String stable = stableSigner.sign(request, signedAt, SIGNATURE_VALIDITY);
+            if (stable != null) {
+                return stable;
+            }
+        } catch (RuntimeException e) {
+            log.warn("Could not sign {} at a fixed time, signing it now instead: {}", key, e.toString());
+        }
+        // Valid for seven days from now, and handed out for at most six: still sound, only not
+        // identical across replicas.
+        return presignGet(request, SIGNATURE_VALIDITY);
+    }
+
+    private long imageEpoch() {
+        CatalogueVersionService versions = catalogueVersions;
+        try {
+            return versions == null ? 0 : versions.snapshot().imageEpoch();
+        } catch (RuntimeException e) {
+            return 0;
+        }
+    }
+
+    /** Bounds memory: drops URLs past their reuse or from an old epoch, and revisions past their window. */
+    private void sweep(long nowMillis, long epoch) {
+        presignedUrlCache.values().removeIf(c -> c.reuseUntilMillis() <= nowMillis || c.imageEpoch() != epoch);
+        if (presignedUrlCache.size() > PRESIGN_CACHE_MAX_ENTRIES) {
+            presignedUrlCache.clear(); // A flood of distinct keys; every URL is recomputable.
+        }
+        long nowSeconds = Math.floorDiv(nowMillis, 1000);
+        localRevisions.entrySet().removeIf(e -> e.getValue() < windowStart(e.getKey(), nowSeconds));
     }
 
     private static boolean isPubliclyCacheable(String cleanKey) {
@@ -465,41 +567,56 @@ public class ContaboObjectService {
     }
 
     /**
-     * Forgets the cached URL for a key, so the next read signs a fresh one.
+     * Gives a key a new URL from now on, because its object was written or removed.
      *
      * <p>Called whenever an object is written or removed. Without it, replacing a banner would
-     * leave up to four hours of visitors looking at the image it replaced — the cost of making
-     * these URLs stable, paid back at the one moment it matters.
+     * leave visitors on the image it replaced for as long as the old URL is cached anywhere, up to
+     * a week: the cost of making these URLs stable, paid back at the one moment it matters. A
+     * product picture also bumps the catalogue version, because catalogue pages cached with the old
+     * URL in them have to be rebuilt.
      */
     private void evictPresignedUrl(String key) {
         if (key == null || key.isBlank()) return;
-        presignedUrlCache.remove(key);
+        String cleanKey = objectKeyOf(key.trim());
+        if (cleanKey == null) return;
+        presignedUrlCache.remove(cleanKey);
+        if (!isPubliclyCacheable(cleanKey)) return;
+
+        long nowSeconds = Math.floorDiv(clock.millis(), 1000);
+        long revision = localRevisions.merge(cleanKey, nowSeconds,
+                (previous, now) -> previous >= now ? previous + 1 : now);
+        long ttl = windowStart(cleanKey, nowSeconds) + REUSE_WINDOW.toSeconds() - nowSeconds + 3600;
         try {
-            redis.delete(PRESIGN_REDIS_PREFIX + key);
+            Long recorded = redis.execute(REVISE,
+                    List.of(REVISION_PREFIX + cleanKey, RedisCatalogueVersionStore.IMAGE_EPOCH_KEY),
+                    String.valueOf(revision), String.valueOf(ttl));
+            if (recorded != null && recorded > revision) {
+                localRevisions.merge(cleanKey, recorded, Math::max);
+            }
+            // A replica still on the previous build reads whole URLs from here; until none does,
+            // keep dropping them.
+            redis.delete(LEGACY_PRESIGN_PREFIX + cleanKey);
         } catch (RuntimeException redisUnavailable) {
-            // The entry lapses on its own within the window; nothing here is worth failing an
-            // upload over.
-            log.warn("Could not evict presign cache for {}: {}", key, redisUnavailable.toString());
+            // This replica uses its own revision at once; the other one hears of the change when
+            // its catalogue reloads after Redis returns. Nothing here is worth failing an upload over.
+            warnRedis("record the image revision of " + cleanKey, redisUnavailable);
+        }
+        presignedUrlCache.remove(cleanKey);
+        if (cleanKey.startsWith("products/")) {
+            CatalogueVersionService versions = catalogueVersions;
+            if (versions != null) {
+                versions.bumpAfterCommit("product image " + cleanKey);
+            }
         }
     }
 
-    private Duration remainingTtl(String redisKey) {
-        Long seconds = redis.getExpire(redisKey, TimeUnit.SECONDS);
-        return (seconds != null && seconds > 0) ? Duration.ofSeconds(seconds) : PRESIGN_UNKNOWN_TTL;
-    }
-
-    /**
-     * Signs a GET URL for an object key. When {@code cacheControl} is non-null it
-     * is attached as the response's Cache-Control so the browser caches the bytes.
-     */
-    private String presignGet(String cleanKey, String cacheControl, Duration signatureTtl) {
-        GetObjectRequest.Builder getObjectRequest = GetObjectRequest.builder()
-                .bucket(properties.getBucketName())
-                .key(cleanKey);
-        if (cacheControl != null) {
-            getObjectRequest.responseCacheControl(cacheControl);
+    private void warnRedis(String what, RuntimeException e) {
+        long now = clock.millis();
+        if (now - lastRedisWarnMillis >= 60_000) {
+            lastRedisWarnMillis = now;
+            log.warn("Could not {} in Redis; image URLs fall back to this replica's own knowledge: {}",
+                    what, e.toString());
         }
-        return presignGet(getObjectRequest.build(), signatureTtl);
     }
 
     /**
@@ -599,6 +716,7 @@ public class ContaboObjectService {
                 .build();
 
         s3Client.copyObject(copyRequest);
+        evictPresignedUrl(destinationKey);
     }
 
     /**

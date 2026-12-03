@@ -1,5 +1,9 @@
 package com.buyology.ecommerce.infrastructure.filter;
 
+import com.buyology.ecommerce.infrastructure.catalogue.CatalogueCacheSettings;
+import com.buyology.ecommerce.infrastructure.catalogue.CatalogueCacheView;
+import com.buyology.ecommerce.infrastructure.catalogue.CatalogueRefreshHooks;
+import com.buyology.ecommerce.infrastructure.catalogue.CatalogueVersionView;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletOutputStream;
@@ -7,6 +11,10 @@ import jakarta.servlet.WriteListener;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpServletResponseWrapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
@@ -17,91 +25,106 @@ import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Short-TTL response cache + real Cache-Control for the public catalogue reads.
+ * Long-lived response cache + real Cache-Control for the public catalogue reads.
  *
  * The storefront's hottest endpoints (/api/product/search and friends) cost 1-2s of pure server
  * time per request and, until this filter, every response left with Spring Security's default
- * {@code no-store} — so neither browsers nor any edge could ever reuse a byte. Catalogue data
- * changes on admin timescales, not per-request: serving a briefly-stale copy is indistinguishable
- * to a shopper and turns repeat loads from seconds into milliseconds.
+ * {@code no-store} — so neither browsers nor any edge could ever reuse a byte.
+ *
+ * <h2>How long an entry lives</h2>
+ *
+ * <p>Until the catalogue changes. Every write to a catalogue table bumps a version shared by all
+ * replicas through Redis ({@code CatalogueVersionService}, read every second), and an entry is current
+ * only while the version it was loaded under is. So an entry can be served for many minutes when
+ * nothing changes, and stops being served within about two seconds of a change anywhere.
+ * <ul>
+ *   <li><b>FRESH</b> — loaded under the current version, less than the soft TTL (10 min) ago: served
+ *       as it is, {@code X-Catalogue-Cache: HIT}.</li>
+ *   <li><b>AGED</b> — current version but past the soft TTL. No write path announced a change, so
+ *       the body is almost certainly still right (the soft TTL is there for what no write path can
+ *       announce: exchange rates, edits made straight in the database). Served at once, marked
+ *       {@code STALE}, and reloaded in the background (stale-while-revalidate).</li>
+ *   <li><b>CHANGED</b> — loaded under an older version: the catalogue has changed and this body may
+ *       not show it. The request reloads it; a request arriving while a reload of the same key is
+ *       already running waits up to {@link CatalogueCacheSettings#changeWait()} for it and is served
+ *       the previous copy, marked {@code STALE}, only when the reload takes longer. Served stale, a
+ *       client that polls the version and refetches would keep the old page until the next change, so
+ *       a change is not left to the background.</li>
+ *   <li><b>EXPIRED</b> — older than the hard TTL (30 min), or past a price change it quotes: never
+ *       served.</li>
+ * </ul>
+ * A stale body leaves with {@code Cache-Control: no-cache}, so no browser keeps it.
+ *
+ * <p>When the version cannot be read (Redis down or slow beyond its trust window) the cache falls back
+ * to exactly its old behaviour: a flat 60 s TTL, no stale serving, the {@code Age} header on hits.
  *
  * <p>Money is safe because the cart re-prices every line against the live discount window on every
  * read and order placement refuses a checkout whose total has gone UP since — not because the numbers
  * in here are fresh. That claim used to be made unconditionally and was false: until V60 a cart
  * line's price was frozen at add-to-cart and copied onto the order verbatim.
  *
- * <p>A flash sale does not switch this cache off. Bodies quoting a sale ARE stored, with their entry
- * EXPIRED AT THE SALE'S OWN BOUNDARY ({@link #nextPriceChange}) instead of at the flat TTL — so the
- * server can never serve a sale price after the sale finished, nor a pre-sale price after it started,
- * and the hottest read path in the shop keeps its cache during the one week it is under the most load.
- * Refusing to store them (the first attempt) paid the whole cost of the guard for a fraction of its
- * benefit: one discounted product anywhere in a list page disabled caching for that page, and a
- * campaign covering the home rails disabled it for most of the catalogue.
- *
- * <p>The flash-sale rail itself stays excluded below: it is nothing but countdowns, and it is cheap
+ * <p>A flash sale does not switch this cache off. Bodies quoting a sale ARE stored, and an entry is
+ * NEVER SERVED AT OR AFTER THE SALE'S OWN BOUNDARY ({@link #nextPriceChange}), fresh or stale — so the
+ * server can never serve a sale price after the sale finished, nor a pre-sale price after it started.
+ * The refresher reloads such a page just after the boundary, so the first visitor after it does not
+ * wait. The flash-sale rail itself stays excluded below: it is nothing but countdowns, and it is cheap
  * because it only prices what is actually on sale.
  *
  * <p>What is left is a browser's own copy of a card, and it is bounded by THE SAME INSTANT as the
  * server entry: any response whose body quotes a sale boundary leaves with {@code max-age} cut to that
- * boundary and with no {@code stale-while-revalidate} at all. Bounding it by the entry's remaining life
- * instead was not enough — an entry holding a sale that ends in two hours is bounded by the TTL, so it
- * looked ordinary, went out with the flat 60s plus a five-minute stale window, and let the browser
- * re-show a sale price for minutes after the sale had ended while the server never would.
+ * boundary and with no {@code stale-while-revalidate} at all. An ordinary page leaves with
+ * {@code public, max-age=60, stale-while-revalidate=300}, as it always has: the server entry living
+ * longer changes nothing about what a browser may keep.
  *
- * Two layers, both keyed by the full URI + query string (which carries lang/country/currency,
- * so market variants never mix):
- * <ul>
- *   <li>an in-memory micro-cache of the JSON bytes (TTL {@link #TTL_MILLIS}) absorbing the
- *       recompute cost;</li>
- *   <li>{@code Cache-Control: public, max-age=60, stale-while-revalidate=300} on the way out,
- *       which Spring Security's CacheControlHeadersWriter respects (it only writes its
- *       no-store trio when no Cache-Control is present), letting browsers and CDNs cache.
- *       Cache hits carry an {@code Age} header so downstream caches don't restart the clock.</li>
- * </ul>
+ * <p>Keyed by the full URI + query string (which carries lang/country/currency, so market variants
+ * never mix). Memory is hard-bounded, because the cache key is attacker-influenced (any junk query
+ * param mints a new key on a permitAll endpoint): bodies are tee-copied while STREAMING through (never
+ * double-buffered), the copy is abandoned past {@link CatalogueCacheSettings#maxBodyBytes()}, and the
+ * whole cache is capped by bytes as well as entries, evicting unservable entries first and then the
+ * least recently used.
  *
- * Memory is hard-bounded, because the cache key is attacker-influenced (any junk query param
- * mints a new key on a permitAll endpoint): bodies are tee-copied while STREAMING through (never
- * double-buffered), the copy is abandoned past {@link #MAX_BODY_BYTES}, and the whole cache is
- * capped by {@link #MAX_TOTAL_BYTES} as well as {@link #MAX_ENTRIES}, evicting expired-then-oldest.
- *
- * Simultaneous misses on one key coalesce behind a striped lock, and that wait is bounded
- * ({@link #LOAD_WAIT_MILLIS}). A load runs the whole request chain, database reads included, so it was
- * once a synchronized block: one stuck read parked every later request on its stripe, for good and
- * beyond the reach of an interrupt. Hits take no lock at all, and a miss that outwaits the bound runs
+ * <p>Loads are single-flight per key: simultaneous misses on one key wait for one load, and that wait is
+ * bounded ({@link CatalogueCacheSettings#loadWait()}). A load runs the whole request chain, database
+ * reads included, so an unbounded wait would let one stuck read park every later request for its key.
+ * Hits take no lock at all, an unrelated key never waits, and a miss that outwaits the bound runs
  * uncached and says so with {@code X-Catalogue-Cache: BYPASS}.
+ *
+ * <p>Background reloads ({@code CatalogueRefresher}) are real requests to this JVM's own port, marked
+ * with a secret header and accepted only from loopback; this filter answers them by loading the key
+ * (or 204 when it is already fresh or loading).
  *
  * Only idempotent GETs on the public, user-independent catalogue paths are cached — the B2B
  * catalogue is excluded (matched on the DECODED path, so percent-encoding can't sneak past),
  * GPS-keyed requests (lat/lng query params, unique per caller) are passed through untouched,
- * and responses are only stored on synchronous HTTP 200 JSON.
+ * and responses are only stored on synchronous HTTP 200 JSON. Nothing on the cache's own path throws:
+ * a failure in the version, ranking or refresh machinery degrades to the flat TTL.
  */
 @Component
-public class CatalogueCacheFilter extends OncePerRequestFilter {
+public class CatalogueCacheFilter extends OncePerRequestFilter implements CatalogueCacheView {
 
-    private static final long TTL_MILLIS = 60_000;
-    private static final int MAX_ENTRIES = 256;
-    private static final int MAX_BODY_BYTES = 768_000;
-    private static final long MAX_TOTAL_BYTES = 48_000_000;
+    private static final Logger log = LoggerFactory.getLogger(CatalogueCacheFilter.class);
+
+    static final String CACHE_HEADER = "X-Catalogue-Cache";
     private static final String CACHE_CONTROL_VALUE = "public, max-age=60, stale-while-revalidate=300";
-    /**
-     * How long a miss queues behind another load on its stripe before running uncached.
-     *
-     * <p>Above a normal cold load, or coalescing stops working on an ordinary day: /api/product has
-     * taken about 3.4s cold on a healthy JVM. Waiting costs a Tomcat thread but no database connection,
-     * because the chain has not started, so erring long is cheap. Past this the database is the problem,
-     * and requests that bypass are limited by the pool and its 5s connection timeout.
-     */
-    private static final long LOAD_WAIT_MILLIS = 5_000;
+    /** The browser's licence on an ordinary page; a sale-bounded one is cut below it. */
+    private static final long BROWSER_MAX_AGE_MILLIS = 60_000;
+    /** A stale body is shown once and kept by no one. */
+    private static final String STALE_CACHE_CONTROL = "no-cache";
     /**
      * The JSON fields that make a body time-sensitive — see {@link #nextPriceChange(byte[])}.
      *
@@ -111,32 +134,81 @@ public class CatalogueCacheFilter extends OncePerRequestFilter {
      */
     private static final String[] PRICE_CHANGE_MARKERS = {"\"flashSaleEndsAt\"", "\"flashSaleStartsAt\""};
 
-    /**
-     * @param expiresAt when this entry stops being servable: {@code storedAt + TTL}, or the next moment
-     *                  a price in the body changes if that comes first.
-     * @param priceChangesAt the next moment a price in this body changes ({@link Long#MAX_VALUE} when
-     *                  it quotes no sale boundary at all). Kept SEPARATELY from {@code expiresAt},
-     *                  which is also bounded by the TTL: the TTL is only how often the server
-     *                  recomputes, while this is the instant the bytes stop being true — and it is
-     *                  therefore the only honest bound on a BROWSER's copy, which the TTL knows
-     *                  nothing about.
-     */
-    private record Entry(byte[] body, String contentType, long storedAt, long expiresAt,
-                         long priceChangesAt) {}
+    enum State { FRESH, AGED, CHANGED, EXPIRED }
 
-    private final ReentrantLock[] loadLocks = java.util.stream.IntStream.range(0, 64)
-            .mapToObj(i -> new ReentrantLock()).toArray(ReentrantLock[]::new);
-    private final long loadWaitMillis;
+    /**
+     * One stored response.
+     *
+     * @param storedAt       when its load STARTED: a body is never younger than the read behind it
+     * @param priceChangesAt the next moment a price in this body changes ({@link Long#MAX_VALUE} when
+     *                       it quotes no sale boundary at all). Nothing serves the entry at or past it.
+     * @param version        the catalogue version when the load started, so a change committed during
+     *                       the load still marks the entry as changed
+     * @param localEpoch     likewise for this replica's own changes made while Redis was unreachable
+     */
+    static final class Entry {
+        final byte[] body;
+        final String contentType;
+        final long storedAt;
+        final long priceChangesAt;
+        final long version;
+        final long localEpoch;
+        volatile long lastAccess;
+
+        Entry(byte[] body, String contentType, long storedAt, long priceChangesAt, long version, long localEpoch) {
+            this.body = body;
+            this.contentType = contentType;
+            this.storedAt = storedAt;
+            this.priceChangesAt = priceChangesAt;
+            this.version = version;
+            this.localEpoch = localEpoch;
+            this.lastAccess = storedAt;
+        }
+    }
+
+    /** The version as seen at one moment, and whether it may be believed. */
+    private record View(CatalogueVersionView.Snapshot snapshot, boolean trusted) {}
+
+    private final CatalogueCacheSettings settings;
+    private final CatalogueVersionView versions;
+    private final CatalogueRefreshHooks hooks;
+    private final Clock clock;
 
     private final Map<String, Entry> cache = new ConcurrentHashMap<>();
+    /** The load running for each key; a request finding one waits on it instead of loading again. */
+    private final Map<String, CompletableFuture<Entry>> loads = new ConcurrentHashMap<>();
     private final AtomicLong totalBytes = new AtomicLong();
+    private final Object storeLock = new Object();
 
+    /** Alone, as before versioning: flat TTL, no background work. */
     public CatalogueCacheFilter() {
-        this(LOAD_WAIT_MILLIS);
+        this(CatalogueCacheSettings.defaults(), CatalogueVersionView.OFFLINE, CatalogueRefreshHooks.NONE,
+                Clock.systemUTC());
     }
 
     CatalogueCacheFilter(long loadWaitMillis) {
-        this.loadWaitMillis = loadWaitMillis;
+        this(CatalogueCacheSettings.defaults().withLoadWait(Duration.ofMillis(loadWaitMillis)),
+                CatalogueVersionView.OFFLINE, CatalogueRefreshHooks.NONE, Clock.systemUTC());
+    }
+
+    /** Each collaborator is optional: without one, the cache runs on its old flat TTL. */
+    @Autowired
+    public CatalogueCacheFilter(ObjectProvider<CatalogueCacheSettings> settings,
+                                ObjectProvider<CatalogueVersionView> versions,
+                                ObjectProvider<CatalogueRefreshHooks> hooks) {
+        this(settings.getIfAvailable(CatalogueCacheSettings::defaults),
+                versions.getIfAvailable(() -> CatalogueVersionView.OFFLINE),
+                hooks.getIfAvailable(() -> CatalogueRefreshHooks.NONE),
+                Clock.systemUTC());
+    }
+
+    CatalogueCacheFilter(CatalogueCacheSettings settings, CatalogueVersionView versions,
+                         CatalogueRefreshHooks hooks, Clock clock) {
+        this.settings = settings;
+        this.versions = versions;
+        this.hooks = hooks;
+        this.clock = clock;
+        hooks.attach(this);
     }
 
     @Override
@@ -165,95 +237,281 @@ public class CatalogueCacheFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
         String key = cacheKey(request);
-        // A hit needs nothing from anyone else, so it never queues behind a load on its stripe.
-        if (serveHit(response, key)) return;
+        long now = clock.millis();
+        View view = view();
+        Entry entry = cache.get(key);
+        State state = entry == null ? null : classify(entry, view, now);
 
-        // Fixed-size locks coalesce simultaneous cold requests without an unbounded key/lock map.
-        ReentrantLock lock = loadLocks[Math.floorMod(key.hashCode(), loadLocks.length)];
-        if (!acquire(lock)) {
-            // Straight through: nothing is stored, and no cacheable header is stamped, because the
-            // sale boundary that bounds a stored body is never read on this path. The response keeps
-            // Spring Security's default no-store.
-            response.setHeader("X-Catalogue-Cache", "BYPASS");
-            filterChain.doFilter(request, response);
+        if (isInternalRefresh(request)) {
+            refresh(request, response, filterChain, key, state);
             return;
         }
-        try {
-            // A coalesced request finds the entry the load ahead of it just stored.
-            if (!serveHit(response, key)) loadAndStore(request, response, filterChain, key);
-        } finally {
-            lock.unlock();
+        recordHit(key);
+
+        // A hit needs nothing from anyone else, so it never waits for a load.
+        if (state == State.FRESH) {
+            serve(response, entry, now, view, "HIT");
+            return;
         }
+        if (state == State.AGED) {
+            serve(response, entry, now, view, "STALE");
+            reloadInBackground(key);
+            return;
+        }
+        if (state == State.EXPIRED) {
+            // Reclaim on the read path too, not only under write pressure.
+            evict(key, entry);
+            entry = null;
+        }
+        // A miss, or a page the catalogue changed under. The changed copy is the fallback if a reload
+        // already running takes too long.
+        loadOrWait(request, response, filterChain, key, entry);
     }
 
-    private boolean acquire(ReentrantLock lock) {
+    /**
+     * Loads the key here, or, when a load of it is already running, waits for that one: up to
+     * {@code changeWait} with a previous copy to fall back on, {@code loadWait} without.
+     */
+    private void loadOrWait(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain,
+                            String key, Entry fallback) throws ServletException, IOException {
+        CompletableFuture<Entry> mine = new CompletableFuture<>();
+        CompletableFuture<Entry> running = loads.putIfAbsent(key, mine);
+        if (running == null) {
+            runLoad(request, response, filterChain, key, mine);
+            return;
+        }
+        Duration wait = fallback != null ? settings.changeWait() : settings.loadWait();
+        Entry loaded;
+        boolean finished;
         try {
-            return lock.tryLock(loadWaitMillis, TimeUnit.MILLISECONDS);
+            loaded = running.get(wait.toMillis(), TimeUnit.MILLISECONDS);
+            finished = true;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return false;
+            loaded = null;
+            finished = false;
+        } catch (TimeoutException | ExecutionException e) {
+            loaded = null;
+            finished = false;
+        }
+
+        long now = clock.millis();
+        View view = view();
+        if (loaded != null) {
+            State state = classify(loaded, view, now);
+            if (state == State.FRESH) {
+                serve(response, loaded, now, view, "HIT");
+                return;
+            }
+            if (state != State.EXPIRED) {
+                // The catalogue changed again while it loaded. Still the newest copy there is.
+                serve(response, loaded, now, view, "STALE");
+                reloadInBackground(key);
+                return;
+            }
+        }
+        if (fallback != null && classify(fallback, view, now) != State.EXPIRED) {
+            serve(response, fallback, now, view, "STALE");
+            return;
+        }
+        if (finished && !Thread.currentThread().isInterrupted()) {
+            // The load ahead finished with nothing to share (not a 200 JSON, too big, or it failed).
+            // Load it here, as a request with no one ahead of it would, if no one else already is.
+            CompletableFuture<Entry> again = new CompletableFuture<>();
+            if (loads.putIfAbsent(key, again) == null) {
+                runLoad(request, response, filterChain, key, again);
+                return;
+            }
+        }
+        // Straight through: nothing is stored, and no cacheable header is stamped, because the
+        // sale boundary that bounds a stored body is never read on this path. The response keeps
+        // Spring Security's default no-store.
+        response.setHeader(CACHE_HEADER, "BYPASS");
+        filterChain.doFilter(request, response);
+    }
+
+    /** Runs the load this request owns, and hands the result to everyone waiting on it. */
+    private void runLoad(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain,
+                         String key, CompletableFuture<Entry> mine) throws ServletException, IOException {
+        Entry stored = null;
+        try {
+            stored = loadAndStore(request, response, filterChain, key);
+        } finally {
+            loads.remove(key, mine);
+            mine.complete(stored);
         }
     }
 
-    private boolean serveHit(HttpServletResponse response, String key) throws IOException {
-        Entry hit = cache.get(key);
-        if (hit == null) return false;
-        long now = System.currentTimeMillis();
-        if (now < hit.expiresAt()) {
-            response.setStatus(HttpServletResponse.SC_OK);
-            response.setContentType(hit.contentType());
-            response.setContentLength(hit.body().length);
-            response.setHeader("Cache-Control", cacheControlFor(hit, now));
-            response.setIntHeader("Age", (int) ((now - hit.storedAt()) / 1000));
-            response.setHeader("X-Catalogue-Cache", "HIT");
-            response.getOutputStream().write(hit.body());
-            return true;
+    /**
+     * Answers one of this replica's own background reloads: loads the key unless it is already fresh
+     * or already loading. 204 when nothing was loaded.
+     */
+    private void refresh(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain,
+                         String key, State state) throws ServletException, IOException {
+        if (state == State.FRESH) {
+            response.setHeader(CACHE_HEADER, "FRESH");
+            response.setStatus(HttpServletResponse.SC_NO_CONTENT);
+            return;
         }
-        // Expired: reclaim on the read path too, not only under write pressure.
-        if (cache.remove(key, hit)) totalBytes.addAndGet(-hit.body().length);
-        return false;
+        CompletableFuture<Entry> mine = new CompletableFuture<>();
+        if (loads.putIfAbsent(key, mine) != null) {
+            response.setHeader(CACHE_HEADER, "COALESCED");
+            response.setStatus(HttpServletResponse.SC_NO_CONTENT);
+            return;
+        }
+        response.setHeader(CACHE_HEADER, "REFRESH");
+        runLoad(request, response, filterChain, key, mine);
     }
 
-    private void loadAndStore(HttpServletRequest request, HttpServletResponse response,
-                              FilterChain filterChain, String key) throws ServletException, IOException {
-        long now = System.currentTimeMillis();
+    private void serve(HttpServletResponse response, Entry entry, long now, View view, String label)
+            throws IOException {
+        entry.lastAccess = now;
+        response.setStatus(HttpServletResponse.SC_OK);
+        response.setContentType(entry.contentType);
+        response.setContentLength(entry.body.length);
+        if ("HIT".equals(label)) {
+            response.setHeader("Cache-Control", cacheControlFor(entry, now));
+            if (!view.trusted()) {
+                // The flat-TTL mode, as before: downstream caches must not restart the clock. With the
+                // version trusted the body is as current as a fresh load, and an Age past max-age would
+                // make every browser treat a current page as already stale.
+                response.setIntHeader("Age", (int) ((now - entry.storedAt) / 1000));
+            }
+        } else {
+            response.setHeader("Cache-Control", STALE_CACHE_CONTROL);
+        }
+        response.setHeader(CACHE_HEADER, label);
+        response.getOutputStream().write(entry.body);
+    }
 
-        TeeResponse tee = new TeeResponse(response, MAX_BODY_BYTES);
+    /** Where an entry stands now. Never servable at or past its price change, whatever the version. */
+    private State classify(Entry entry, View view, long now) {
+        if (now >= entry.priceChangesAt) return State.EXPIRED;
+        long age = now - entry.storedAt;
+        boolean current = entry.version == view.snapshot().version()
+                && entry.localEpoch == view.snapshot().localEpoch();
+        if (!view.trusted()) {
+            // Flat TTL, exactly as before versioning; nothing stale is served.
+            return current && age < settings.degradedTtl().toMillis() ? State.FRESH : State.EXPIRED;
+        }
+        if (age >= settings.hardTtl().toMillis()) return State.EXPIRED;
+        if (!current) return State.CHANGED;
+        return age < settings.softTtl().toMillis() ? State.FRESH : State.AGED;
+    }
+
+    private View view() {
+        try {
+            return new View(versions.snapshot(), versions.isTrusted());
+        } catch (RuntimeException e) {
+            return new View(CatalogueVersionView.OFFLINE.snapshot(), false);
+        }
+    }
+
+    private Entry loadAndStore(HttpServletRequest request, HttpServletResponse response,
+                               FilterChain filterChain, String key) throws ServletException, IOException {
+        long startedAt = clock.millis();
+        // Read before the chain: a change committed while it runs must leave this entry marked changed.
+        CatalogueVersionView.Snapshot loadedUnder = view().snapshot();
+
+        TeeResponse tee = new TeeResponse(response, settings.maxBodyBytes());
         filterChain.doFilter(request, tee);
         tee.flushWriter();
 
         byte[] body = tee.copiedBody();
         String contentType = tee.getContentType();
-        if (!request.isAsyncStarted()
-                && tee.getStatus() == HttpServletResponse.SC_OK
-                && body != null && body.length > 0
-                && contentType != null
-                && contentType.contains(MediaType.APPLICATION_JSON_VALUE)) {
-            long priceChangesAt = nextPriceChange(body);
-            long expiresAt = Math.min(now + TTL_MILLIS, priceChangesAt);
-            // A sale that ends within this request is not worth a cache entry; it would only be
-            // served to nobody and then swept.
-            if (expiresAt > now) {
-                store(key, new Entry(body, contentType, now, expiresAt, priceChangesAt));
-                // The header was stamped at the first body byte, before the body existed to be
-                // inspected. Best effort: if nothing has been flushed to the client yet — which is
-                // every catalogue response that fits Tomcat's buffer, i.e. nearly all of them — cut
-                // the browser's licence down to the price change too. Past commit this is a silent
-                // no-op and the flat directive stands.
-                //
-                // Bounded by the PRICE CHANGE, not by this entry's expiry, and that is the whole fix:
-                // the old test was `expiresAt < now + TTL`, so a sale ending 70 seconds from now — just
-                // outside the TTL — left the flat directive in place and handed the browser
-                // max-age=60 plus stale-while-revalidate=300. That licenses it to re-show the sale
-                // price past the end and then serve it stale for five minutes more. The card said 750
-                // while the basket stamped 1000, with no 409 to catch it because the line was never
-                // stamped at 750 — the same inversion this cache exists to avoid, relocated into the
-                // browser.
-                if (!response.isCommitted() && priceChangesAt < Long.MAX_VALUE) {
-                    response.setHeader("Cache-Control",
-                            cacheControl(Math.min(TTL_MILLIS, priceChangesAt - now)));
-                }
+        if (request.isAsyncStarted()
+                || tee.getStatus() != HttpServletResponse.SC_OK
+                || body == null || body.length == 0
+                || contentType == null
+                || !contentType.contains(MediaType.APPLICATION_JSON_VALUE)) {
+            return null;
+        }
+        long priceChangesAt = nextPriceChange(body);
+        long now = clock.millis();
+        // A sale that ends within this request is not worth a cache entry; it would only be
+        // served to nobody and then swept.
+        if (priceChangesAt <= now) return null;
+
+        Entry entry = new Entry(body, contentType, startedAt, priceChangesAt,
+                loadedUnder.version(), loadedUnder.localEpoch());
+        store(key, entry);
+        if (priceChangesAt < Long.MAX_VALUE) {
+            reloadAt(key, priceChangesAt);
+            // The header was stamped at the first body byte, before the body existed to be
+            // inspected. Best effort: if nothing has been flushed to the client yet — which is
+            // every catalogue response that fits Tomcat's buffer, i.e. nearly all of them — cut
+            // the browser's licence down to the price change too. Past commit this is a silent
+            // no-op and the flat directive stands.
+            //
+            // Bounded by the PRICE CHANGE, not by this entry's expiry, and that is the whole fix:
+            // the old test was `expiresAt < now + TTL`, so a sale ending 70 seconds from now — just
+            // outside the TTL — left the flat directive in place and handed the browser
+            // max-age=60 plus stale-while-revalidate=300. That licenses it to re-show the sale
+            // price past the end and then serve it stale for five minutes more. The card said 750
+            // while the basket stamped 1000, with no 409 to catch it because the line was never
+            // stamped at 750 — the same inversion this cache exists to avoid, relocated into the
+            // browser.
+            if (!response.isCommitted()) {
+                response.setHeader("Cache-Control",
+                        cacheControl(Math.min(BROWSER_MAX_AGE_MILLIS, priceChangesAt - now)));
             }
+        }
+        return entry;
+    }
+
+    // ── What the refresher may ask ───────────────────────────────────────────
+
+    @Override
+    public boolean needsReload(String key) {
+        Entry entry = cache.get(key);
+        return entry == null || classify(entry, view(), clock.millis()) != State.FRESH;
+    }
+
+    @Override
+    public boolean holds(String key) {
+        return cache.containsKey(key);
+    }
+
+    @Override
+    public List<String> recentKeys(int limit) {
+        return cache.entrySet().stream()
+                .sorted(Comparator.comparingLong((Map.Entry<String, Entry> e) -> e.getValue().lastAccess).reversed())
+                .limit(limit)
+                .map(Map.Entry::getKey)
+                .toList();
+    }
+
+    // ── Hooks, none of which may fail a request ──────────────────────────────
+
+    private boolean isInternalRefresh(HttpServletRequest request) {
+        try {
+            return hooks.isInternalRefresh(request);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private void reloadInBackground(String key) {
+        try {
+            hooks.reloadInBackground(key);
+        } catch (RuntimeException e) {
+            log.debug("Could not queue a catalogue reload: {}", e.toString());
+        }
+    }
+
+    private void reloadAt(String key, long atMillis) {
+        try {
+            hooks.reloadAt(key, atMillis);
+        } catch (RuntimeException e) {
+            log.debug("Could not schedule a catalogue reload: {}", e.toString());
+        }
+    }
+
+    private void recordHit(String key) {
+        try {
+            hooks.recordHit(key);
+        } catch (RuntimeException e) {
+            // Ranking only.
         }
     }
 
@@ -261,10 +519,10 @@ public class CatalogueCacheFilter extends OncePerRequestFilter {
      * The soonest moment a price in this body changes — the nearest {@code flashSaleEndsAt} or
      * {@code flashSaleStartsAt} it quotes — or {@link Long#MAX_VALUE} when it quotes neither.
      *
-     * <p>This is what lets a sale body be cached safely. There is no eviction hook — nothing in
-     * StoreProductService can reach in here when a sale is created or ended — so the only honest
-     * bound on an entry quoting a sale is the sale's own boundary, read back out of the bytes we just
-     * served.
+     * <p>This is what lets a sale body be cached safely. Creating or editing a sale is a write and
+     * bumps the catalogue version, but a sale STARTING or ENDING is only a moment passing, which no
+     * write announces — so the only honest bound on an entry quoting a sale is the sale's own boundary,
+     * read back out of the bytes we just served.
      *
      * <p>BOTH boundaries, because a body can be stale in both directions. The end was obvious: a
      * stored sale price outliving its sale. The start is the same bug walking backwards and was missed
@@ -328,9 +586,9 @@ public class CatalogueCacheFilter extends OncePerRequestFilter {
      * The server never serves a stale price and the browser then does, for up to six minutes.
      */
     private static String cacheControlFor(Entry entry, long now) {
-        return entry.priceChangesAt() == Long.MAX_VALUE
+        return entry.priceChangesAt == Long.MAX_VALUE
                 ? CACHE_CONTROL_VALUE
-                : cacheControl(Math.min(TTL_MILLIS, entry.priceChangesAt() - now));
+                : cacheControl(Math.min(BROWSER_MAX_AGE_MILLIS, entry.priceChangesAt - now));
     }
 
     /**
@@ -347,29 +605,45 @@ public class CatalogueCacheFilter extends OncePerRequestFilter {
         return query == null ? request.getRequestURI() : request.getRequestURI() + "?" + query;
     }
 
-    /** Bounded put: expired entries first, then oldest, until both entry and byte budgets fit. */
+    /** Can never be served again, in any mode: past its price change or its hard TTL. */
+    private boolean unservable(Entry entry, long now) {
+        return now >= entry.priceChangesAt || now - entry.storedAt >= settings.hardTtl().toMillis();
+    }
+
+    private void evict(String key, Entry entry) {
+        if (cache.remove(key, entry)) totalBytes.addAndGet(-entry.body.length);
+    }
+
+    /** Bounded put: unservable entries first, then the least recently used, until both budgets fit. */
     private void store(String key, Entry entry) {
-        long now = entry.storedAt();
-        if (cache.size() >= MAX_ENTRIES || totalBytes.get() + entry.body().length > MAX_TOTAL_BYTES) {
-            cache.entrySet().removeIf(e -> {
-                if (e.getValue().expiresAt() <= now) {
-                    totalBytes.addAndGet(-e.getValue().body().length);
-                    return true;
-                }
-                return false;
-            });
-        }
-        while (cache.size() >= MAX_ENTRIES || totalBytes.get() + entry.body().length > MAX_TOTAL_BYTES) {
-            var oldest = cache.entrySet().stream()
-                    .min(Comparator.comparingLong(e -> e.getValue().storedAt()))
-                    .orElse(null);
-            if (oldest == null) break;
-            if (cache.remove(oldest.getKey(), oldest.getValue())) {
-                totalBytes.addAndGet(-oldest.getValue().body().length);
+        synchronized (storeLock) {
+            long now = clock.millis();
+            if (!fits(key, entry)) {
+                cache.entrySet().removeIf(e -> {
+                    if (unservable(e.getValue(), now)) {
+                        totalBytes.addAndGet(-e.getValue().body.length);
+                        return true;
+                    }
+                    return false;
+                });
             }
+            while (!fits(key, entry)) {
+                var coldest = cache.entrySet().stream()
+                        .min(Comparator.comparingLong((Map.Entry<String, Entry> e) -> e.getValue().lastAccess))
+                        .orElse(null);
+                if (coldest == null) break;
+                evict(coldest.getKey(), coldest.getValue());
+            }
+            Entry previous = cache.put(key, entry);
+            totalBytes.addAndGet(entry.body.length - (previous == null ? 0 : previous.body.length));
         }
-        Entry previous = cache.put(key, entry);
-        totalBytes.addAndGet(entry.body().length - (previous == null ? 0 : previous.body().length));
+    }
+
+    private boolean fits(String key, Entry entry) {
+        Entry existing = cache.get(key);
+        int entries = cache.size() + (existing == null ? 1 : 0);
+        long bytes = totalBytes.get() + entry.body.length - (existing == null ? 0 : existing.body.length);
+        return entries <= settings.maxEntries() && bytes <= settings.maxTotalBytes();
     }
 
     /**

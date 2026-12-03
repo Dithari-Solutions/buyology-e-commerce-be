@@ -1077,6 +1077,15 @@ public class ProductService {
         return ids;
     }
 
+    /**
+     * Forgets the primary-category memo when the catalogue changes, so a renamed or re-parented
+     * category reorders the catalogue as soon as the cached pages reload, not up to five minutes later.
+     */
+    @org.springframework.context.event.EventListener
+    public void onCatalogueChanged(com.buyology.ecommerce.infrastructure.catalogue.CatalogueChangedEvent event) {
+        primaryCategoryIdsCache = null;
+    }
+
     /** Selects the B2B catalog candidate products (country-scoped when a country is supplied). */
     private List<Product> selectB2bProducts(String countryCode) {
         return (countryCode != null && !countryCode.isBlank())

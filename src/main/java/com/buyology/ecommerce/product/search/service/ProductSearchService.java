@@ -43,6 +43,14 @@ public class ProductSearchService {
         ensureIndexExists();
     }
 
+    /** Optional: announces a full reindex to the catalogue cache. Absent in tests. */
+    private volatile com.buyology.ecommerce.infrastructure.catalogue.CatalogueVersionService catalogueVersions;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCatalogueVersions(com.buyology.ecommerce.infrastructure.catalogue.CatalogueVersionService catalogueVersions) {
+        this.catalogueVersions = catalogueVersions;
+    }
+
     private void ensureIndexExists() {
         IndexOperations indexOps = elasticsearchOperations.indexOps(ProductDocument.class);
         if (!indexOps.exists()) {
@@ -88,6 +96,9 @@ public class ProductSearchService {
                 .collect(Collectors.toList());
         productSearchRepository.saveAll(docs);
         log.info("[ES] Force reindex complete");
+        // Search pages are cached; a reindex writes no catalogue row, so nothing else would tell them.
+        var versions = catalogueVersions;
+        if (versions != null) versions.bumpAfterCommit("search reindex");
     }
 
     public void deleteProduct(Product product) {

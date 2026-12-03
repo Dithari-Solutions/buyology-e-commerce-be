@@ -61,13 +61,17 @@ class CatalogueCacheConcurrencyTest {
         assertEquals("{\"data\":\"own\"}", second.getContentAsString());
         assertTrue(waited >= WAIT_MS - 10 && waited < 2_000, "waited " + waited + "ms");
     }
-    @Test void aStuckLoadHoldsAnUnrelatedKeyOnItsStripeNoLongerThanThat() throws Exception {
+    /** Loads are single-flight per key now, not per lock stripe: a stuck key holds no other key at all. */
+    @Test void aStuckLoadNeverHoldsAnUnrelatedKeyEvenOnWhatWasItsStripe() throws Exception {
         Future<MockHttpServletResponse> stuck = startStuckLoad("q=phone");
         long began = System.nanoTime();
         MockHttpServletResponse neighbour = send(sameStripeAs("q=phone"), servingJson("{\"data\":[]}"));
-        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began) < 2_000);
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began) < WAIT_MS, "it must not wait at all");
         assertFalse(stuck.isDone());
-        assertEquals("BYPASS", neighbour.getHeader(CACHE_HEADER));
+        assertNull(neighbour.getHeader(CACHE_HEADER), "its own load, not a BYPASS");
+        assertEquals("{\"data\":[]}", neighbour.getContentAsString());
+        assertEquals("HIT", send(sameStripeAs("q=phone"), servingJson("{\"data\":\"not-this\"}")).getHeader(CACHE_HEADER),
+                "and it was stored");
     }
     @Test void aHitNeverQueuesBehindALoadOnItsStripe() throws Exception {
         String neighbour = sameStripeAs("q=phone");

@@ -144,6 +144,9 @@ public class SecurityConfig {
                         .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/product/**").permitAll()
                         .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/category/**").permitAll()
                         .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/brand").permitAll()
+                        // The catalogue version the website polls to know when to refetch: a number
+                        // and a time, read from memory.
+                        .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/catalogue/version").permitAll()
                         .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/countries/**").permitAll()
                         .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/currency/**").permitAll()
                         .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/reviews/**").permitAll()
