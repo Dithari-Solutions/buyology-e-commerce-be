@@ -18,5 +18,8 @@ public interface SupplierProductChangeRequestRepository
 
     boolean existsByProductIdAndStatus(UUID productId, Status status);
 
+    /** Requests in a status that carry a payload — the pending edits a spec-option merge may need to rewrite. */
+    java.util.List<SupplierProductChangeRequest> findByStatusAndPayloadIsNotNull(Status status);
+
     Optional<SupplierProductChangeRequest> findByIdAndSupplierId(UUID id, UUID supplierId);
 }

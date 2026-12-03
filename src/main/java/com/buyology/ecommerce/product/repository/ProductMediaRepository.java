@@ -19,6 +19,9 @@ public interface ProductMediaRepository extends JpaRepository<ProductMedia, UUID
 
     List<ProductMedia> findByProductIdAndColorOptionIsNull(UUID productId);
 
+    /** Media attached to any of these (colour) product spec options. */
+    List<ProductMedia> findByColorOption_IdIn(java.util.Collection<UUID> optionIds);
+
     /** The stored URL of a media item, unless its product has been deleted. */
     @Query("SELECT m.url FROM ProductMedia m WHERE m.id = :id AND m.product.status <> 'DELETED'")
     Optional<String> findUrlOfLiveProductMedia(@Param("id") UUID id);

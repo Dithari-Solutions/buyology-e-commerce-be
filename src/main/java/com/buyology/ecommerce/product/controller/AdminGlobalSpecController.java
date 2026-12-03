@@ -3,6 +3,7 @@ package com.buyology.ecommerce.product.controller;
 import com.buyology.ecommerce.common.response.ApiResponse;
 import com.buyology.ecommerce.product.dto.CreateGlobalSpecGroupRequest;
 import com.buyology.ecommerce.product.dto.GlobalSpecGroupResponse;
+import com.buyology.ecommerce.product.dto.MergeSpecOptionsRequest;
 import com.buyology.ecommerce.product.dto.ReorderSpecOptionsRequest;
 import com.buyology.ecommerce.product.dto.UpdateSpecGroupRequest;
 import com.buyology.ecommerce.product.service.GlobalSpecService;
@@ -92,5 +93,18 @@ public class AdminGlobalSpecController {
             @PathVariable UUID groupId,
             @Valid @RequestBody ReorderSpecOptionsRequest request) {
         return globalSpecService.reorderOptions(groupId, request.getOptionIds());
+    }
+
+    @Operation(summary = "Merge duplicate options of a spec group into one",
+            description = "Moves every product, variant, cart and pending supplier-edit reference from the "
+                    + "mergeOptionIds onto keepOptionId (dropping links that would become duplicates), deletes "
+                    + "the merged options, and returns the updated group. One transaction.")
+    @PreAuthorize("hasRole('SUPERADMIN') or hasAuthority('product:spec:update') or @rbacPolicy.legacyAdmin()")
+    // The documented path is /groups/{groupId}/...; the second matches this controller's other group routes.
+    @PostMapping({"/groups/{groupId}/options/merge", "/{groupId}/options/merge"})
+    public ResponseEntity<ApiResponse<GlobalSpecGroupResponse>> mergeOptions(
+            @PathVariable UUID groupId,
+            @RequestBody MergeSpecOptionsRequest request) {
+        return globalSpecService.mergeOptions(groupId, request);
     }
 }

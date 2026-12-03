@@ -12,5 +12,7 @@ public interface ProductSpecOptionTranslationRepository extends JpaRepository<Pr
 
     Optional<ProductSpecOptionTranslation> findByOption_IdAndLanguage(UUID optionId, Language language);
 
+    List<ProductSpecOptionTranslation> findAllByOption_IdIn(java.util.Collection<UUID> optionIds);
+
     List<ProductSpecOptionTranslation> findAllByOption_Id(UUID optionId);
 }

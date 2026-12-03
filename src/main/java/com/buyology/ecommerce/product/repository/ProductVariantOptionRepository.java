@@ -10,5 +10,8 @@ public interface ProductVariantOptionRepository extends JpaRepository<ProductVar
 
     List<ProductVariantOption> findByVariantId(UUID variantId);
 
+    /** Every variant link to any of these product spec options (used when merging spec options). */
+    List<ProductVariantOption> findByOption_IdIn(java.util.Collection<UUID> optionIds);
+
     List<ProductVariantOption> findByVariantIdIn(List<UUID> variantIds);
 }

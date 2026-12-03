@@ -12,6 +12,9 @@ public interface CartItemSpecSelectionRepository extends JpaRepository<CartItemS
 
     List<CartItemSpecSelection> findByCartItemId(UUID cartItemId);
 
+    /** Cart selections of any of these product spec options (used when merging spec options). */
+    List<CartItemSpecSelection> findBySpecOption_IdIn(java.util.Collection<UUID> specOptionIds);
+
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Transactional
     @org.springframework.data.jpa.repository.Query("DELETE FROM CartItemSpecSelection ciss WHERE ciss.cartItem.id = :cartItemId")

@@ -15,6 +15,9 @@ public interface ProductSpecOptionRepository extends JpaRepository<ProductSpecOp
 
     List<ProductSpecOption> findByGroup_IdIn(List<UUID> groupIds);
 
+    /** Product-level copies of any of these global options, in a stable order (used by the merge). */
+    List<ProductSpecOption> findByGlobalSpecOption_IdInOrderByIdAsc(java.util.Collection<UUID> globalOptionIds);
+
     /** Null product-option links to any global option of the given group, so the group can be deleted. */
     @Modifying
     @Query("update ProductSpecOption o set o.globalSpecOption = null "
