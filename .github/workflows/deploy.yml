@@ -108,19 +108,28 @@ jobs:
 
       - name: Build JAR
         run: |
-          # Same first-download failure as the tests guard against: in run 47334392514 the wrapper's
-          # fetch of Maven itself ("wget: Failed to fetch ... apache-maven-3.9.12-bin.zip") failed in
-          # under a second, after every test had passed, and the release was never built. Fetch Maven
-          # and the dependencies first, up to three times, then build.
+          # The wrapper's fetch of Maven itself ("wget: Failed to fetch ... apache-maven-3.9.12-bin.zip")
+          # has failed on this job's runner after every test had passed: once in run 47334392514, and
+          # three times in a row in run 47435041611, while the test job of the same run got through.
+          # So: Maven Central first, then Google's mirror of it, then the Maven the runner ships with.
+          MVN=""
           for attempt in 1 2 3; do
+            if [ "$attempt" -ge 2 ]; then
+              export MVNW_REPOURL=https://maven-central.storage-download.googleapis.com/maven2
+            fi
             if ./mvnw -B -q dependency:resolve dependency:resolve-plugins > mvn-resolve.log 2>&1; then
+              MVN=./mvnw
               break
             fi
-            echo "Dependency download failed (attempt $attempt of 3):"
+            echo "Maven download failed (attempt $attempt of 3, ${MVNW_REPOURL:-Maven Central}):"
             tail -n 20 mvn-resolve.log
-            if [ "$attempt" -lt 3 ]; then sleep 20; fi
+            if [ "$attempt" -lt 3 ]; then sleep 30; fi
           done
-          ./mvnw -B clean package -DskipTests
+          if [ -z "$MVN" ]; then
+            echo "Using the runner's own Maven instead: $(mvn -v | head -n 1)"
+            MVN=mvn
+          fi
+          "$MVN" -B clean package -DskipTests
 
       - name: Log in to DockerHub
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
