@@ -107,7 +107,20 @@ jobs:
           cache: maven
 
       - name: Build JAR
-        run: ./mvnw clean package -DskipTests
+        run: |
+          # Same first-download failure as the tests guard against: in run 47334392514 the wrapper's
+          # fetch of Maven itself ("wget: Failed to fetch ... apache-maven-3.9.12-bin.zip") failed in
+          # under a second, after every test had passed, and the release was never built. Fetch Maven
+          # and the dependencies first, up to three times, then build.
+          for attempt in 1 2 3; do
+            if ./mvnw -B -q dependency:resolve dependency:resolve-plugins > mvn-resolve.log 2>&1; then
+              break
+            fi
+            echo "Dependency download failed (attempt $attempt of 3):"
+            tail -n 20 mvn-resolve.log
+            if [ "$attempt" -lt 3 ]; then sleep 20; fi
+          done
+          ./mvnw -B clean package -DskipTests
 
       - name: Log in to DockerHub
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
