@@ -15,6 +15,7 @@ import org.springframework.boot.autoconfigure.web.servlet.WebMvcAutoConfiguratio
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -39,7 +40,10 @@ class CatalogueVersionEndpointSecurityTest {
 
     private static final String STOREFRONT = "https://buyology.online";
 
+    // The controller is imported, not built with `new`, so Spring picks its constructor exactly as the
+    // application does. Built by hand, this test passed while the real application could not start.
     @Configuration(proxyBeanMethods = false)
+    @Import(CatalogueVersionController.class)
     static class Catalogue {
         final CatalogueVersionService versions = mock(CatalogueVersionService.class);
 
@@ -49,9 +53,6 @@ class CatalogueVersionEndpointSecurityTest {
         }
 
         @Bean CatalogueVersionService catalogueVersionService() { return versions; }
-        @Bean CatalogueVersionController catalogueVersionController(CatalogueVersionService versions) {
-            return new CatalogueVersionController(versions);
-        }
         @Bean(name = "rbacPolicy") RbacPolicy rbacPolicy() { return mock(RbacPolicy.class); }
     }
 

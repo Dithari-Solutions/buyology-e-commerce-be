@@ -3,6 +3,7 @@ package com.buyology.ecommerce.infrastructure.catalogue;
 import com.buyology.ecommerce.common.response.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -39,6 +40,12 @@ public class CatalogueVersionController {
 
     private record Memo(CatalogueVersion value, long until) {}
 
+    /**
+     * The constructor Spring uses. {@code @Autowired} is required: with two constructors and neither
+     * marked, Spring looks for a no-argument one, finds none, and the application does not start
+     * (release 3f4b982 failed its deploy health gate on exactly that).
+     */
+    @Autowired
     public CatalogueVersionController(CatalogueVersionService versions) {
         this(versions, Clock.systemUTC());
     }
