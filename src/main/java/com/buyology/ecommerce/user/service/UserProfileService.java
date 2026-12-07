@@ -299,7 +299,7 @@ public class UserProfileService {
         res.setFirstName(user.getFirstName());
         res.setLastName(user.getLastName());
         res.setPhoneNumber(profile.getPhoneNumber());
-        res.setPhoneVerified(profile.isPhoneVerified());
+        res.setPhoneVerified(phoneCountsAsVerified(profile));
         res.setPhoneVerificationAvailable(phoneVerificationGuard.isPhoneOtpEnabled());
         res.setDateOfBirth(profile.getDateOfBirth());
         String avatarUrl = null;
@@ -352,9 +352,21 @@ public class UserProfileService {
         Users user = findUser(userId);
         UserProfiles profile = findOrCreateProfile(user);
         List<String> missing = new ArrayList<>();
-        if (isBlank(profile.getPhoneNumber()))   missing.add("phoneNumber");
-        else if (!profile.isPhoneVerified())     missing.add("phoneVerification");
+        if (isBlank(profile.getPhoneNumber()))      missing.add("phoneNumber");
+        else if (!phoneCountsAsVerified(profile))   missing.add("phoneVerification");
         return missing;
+    }
+
+    /**
+     * Whether the saved number counts as confirmed. While verification SMS is switched off a number
+     * cannot be confirmed, so a saved one counts: nothing asks for a code that cannot be sent, and
+     * the website and every released app stop offering a "Verify" button that can only fail. The
+     * stored flag is left as it is, so turning SMS back on (PHONE_OTP_ENABLED) shows the real state
+     * again.
+     */
+    private boolean phoneCountsAsVerified(UserProfiles profile) {
+        if (profile.isPhoneVerified()) return true;
+        return !phoneVerificationGuard.isPhoneOtpEnabled() && !isBlank(profile.getPhoneNumber());
     }
 
     private List<String> computeMissingFields(Users user, UserProfiles profile) {

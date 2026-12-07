@@ -151,8 +151,19 @@ public class ContactVerificationService {
 
     // ── Gates used by submit flows ─────────────────────────────────────────────
 
-    /** True when the target has a verified record within the configured validity window. */
+    /**
+     * True when the target has a verified record within the configured validity window.
+     *
+     * <p>A phone counts as verified while verification SMS is switched off: no code can be sent,
+     * so demanding one would block the B2B and supplier sign-ups outright. The number is still
+     * required and stored, just not confirmed. Turning SMS back on (PHONE_OTP_ENABLED) restores
+     * the check.
+     */
     public boolean isVerified(Channel channel, String targetRaw) {
+        if (channel == Channel.PHONE && !guard.isPhoneOtpEnabled()
+                && targetRaw != null && !targetRaw.isBlank()) {
+            return true;
+        }
         String target = normalize(channel, targetRaw);
         return repo.findTopByChannelAndTargetOrderByCreatedAtDesc(channel, target)
                 .filter(ContactVerification::isVerified)

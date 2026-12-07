@@ -185,8 +185,10 @@ public class GiveawayService {
         }
         // Checked on the write, not just advertised by the status endpoint. The verified phone is
         // the anti-abuse rule rather than a courtesy: it is what stops one person entering from
-        // several accounts. No address is asked for — a winner can be asked for one when there is
-        // a winner.
+        // several accounts. While verification SMS is switched off a saved number counts as
+        // verified (UserProfileService.phoneCountsAsVerified), so then only the one-entry-per-
+        // account and per-Instagram rules hold. No address is asked for — a winner can be asked
+        // for one when there is a winner.
         List<String> missing = userProfileService.missingForContactableAction(userId);
         if (!missing.isEmpty()) {
             throw new IllegalStateException(
