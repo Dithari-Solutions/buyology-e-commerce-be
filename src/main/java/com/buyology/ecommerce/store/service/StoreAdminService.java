@@ -33,6 +33,22 @@ public class StoreAdminService {
         this.userRepository = userRepository;
     }
 
+    /** Puts changes in the activity history; absent where a test builds this service by hand. */
+    private StoreActivityRecorder storeActivity;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setStoreActivityRecorder(StoreActivityRecorder storeActivity) {
+        this.storeActivity = storeActivity;
+    }
+
+    /** "added/removed a store admin" or a role change, with who the admin is. */
+    private void recordAdmin(String action, StoreAdmin admin, com.buyology.ecommerce.activity.service.ActivityChanges changes) {
+        if (storeActivity == null || admin == null) return;
+        UUID userId = admin.getUser() == null ? null : admin.getUser().getId();
+        com.buyology.ecommerce.activity.service.ActivityChanges all = com.buyology.ecommerce.activity.service.ActivityChanges.of().set("admin", storeActivity.personName(userId)).addAll(changes);
+        storeActivity.store(action, admin.getStore(), all);
+    }
+
     @Transactional
     public ResponseEntity<ApiResponse<StoreAdminResponse>> assignAdmin(
             UUID storeId, AssignStoreAdminRequest request) {
@@ -64,6 +80,7 @@ public class StoreAdminService {
 
         StoreAdmin admin = new StoreAdmin(store, user, request.getStoreRole(), assignedBy);
         StoreAdmin saved = storeAdminRepository.save(admin);
+        recordAdmin(com.buyology.ecommerce.activity.service.ActivityActions.STORE_ADMIN_ADD, saved, com.buyology.ecommerce.activity.service.ActivityChanges.of().set("role", saved.getStoreRole()));
         return ApiResponse.created(toResponse(saved), "Store admin assigned successfully");
     }
 
@@ -104,10 +121,21 @@ public class StoreAdminService {
             return ApiResponse.failure(HttpStatus.NOT_FOUND, "Store admin not found with id: " + adminId);
         }
 
+        Object roleBefore = admin.getStoreRole();
+        boolean activeBefore = Boolean.TRUE.equals(admin.getIsActive());
         if (request.getStoreRole() != null) admin.setStoreRole(request.getStoreRole());
         if (request.getIsActive() != null) admin.setIsActive(request.getIsActive());
 
         StoreAdmin saved = storeAdminRepository.save(admin);
+        boolean activeAfter = Boolean.TRUE.equals(saved.getIsActive());
+        if (!activeBefore && activeAfter) {
+            recordAdmin(com.buyology.ecommerce.activity.service.ActivityActions.STORE_ADMIN_ADD, saved, com.buyology.ecommerce.activity.service.ActivityChanges.of().set("role", saved.getStoreRole()));
+        } else if (activeBefore && !activeAfter) {
+            recordAdmin(com.buyology.ecommerce.activity.service.ActivityActions.STORE_ADMIN_REMOVE, saved, com.buyology.ecommerce.activity.service.ActivityChanges.of());
+        } else {
+            com.buyology.ecommerce.activity.service.ActivityChanges role = com.buyology.ecommerce.activity.service.ActivityChanges.of().change("role", roleBefore, saved.getStoreRole());
+            if (!role.isEmpty()) recordAdmin(com.buyology.ecommerce.activity.service.ActivityActions.STORE_UPDATE, saved, role);
+        }
         return ApiResponse.success(toResponse(saved), "Store admin updated successfully");
     }
 
@@ -117,8 +145,10 @@ public class StoreAdminService {
         if (admin == null) {
             return ApiResponse.failure(HttpStatus.NOT_FOUND, "Store admin not found with id: " + adminId);
         }
+        boolean wasActive = Boolean.TRUE.equals(admin.getIsActive());
         admin.setIsActive(false);
         storeAdminRepository.save(admin);
+        if (wasActive) recordAdmin(com.buyology.ecommerce.activity.service.ActivityActions.STORE_ADMIN_REMOVE, admin, com.buyology.ecommerce.activity.service.ActivityChanges.of());
         return ApiResponse.success(null, "Store admin removed successfully");
     }
 

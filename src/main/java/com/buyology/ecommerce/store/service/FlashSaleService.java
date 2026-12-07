@@ -51,6 +51,14 @@ public class FlashSaleService {
         this.storeProductService = storeProductService;
     }
 
+    /** Puts changes in the activity history; absent where a test builds this service by hand. */
+    private StoreActivityRecorder storeActivity;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setStoreActivityRecorder(StoreActivityRecorder storeActivity) {
+        this.storeActivity = storeActivity;
+    }
+
     // ── Put products on the flash sale ────────────────────────────────────────
 
     @Transactional
@@ -106,11 +114,14 @@ public class FlashSaleService {
 
         List<StoreProduct> saved = new ArrayList<>(planned.size());
         for (Planned p : planned) {
+            StoreActivityRecorder.Listing before = storeActivity == null ? null : storeActivity.listing(p.storeProduct());
             p.storeProduct().setDiscountType(p.discountType());
             p.storeProduct().setDiscountValue(p.discountValue());
             p.storeProduct().setDiscountStartsAt(batchStart);
             p.storeProduct().setDiscountEndsAt(p.endsAt());
-            saved.add(storeProductRepository.save(p.storeProduct()));
+            StoreProduct row = storeProductRepository.save(p.storeProduct());
+            if (storeActivity != null) storeActivity.listingChanged(row, before, "Put on the flash sale");
+            saved.add(row);
         }
         List<StoreProductResponse> responses = storeProductService.toResponseBatch(saved, now);
 
@@ -165,8 +176,11 @@ public class FlashSaleService {
         }
         List<StoreProduct> cleared = new ArrayList<>(rows.size());
         for (StoreProduct sp : rows) {
+            StoreActivityRecorder.Listing before = storeActivity == null ? null : storeActivity.listing(sp);
             clear(sp);
-            cleared.add(storeProductRepository.save(sp));
+            StoreProduct row = storeProductRepository.save(sp);
+            if (storeActivity != null) storeActivity.listingChanged(row, before, "Taken off the flash sale");
+            cleared.add(row);
         }
         List<StoreProductResponse> responses = storeProductService.toResponseBatch(cleared, now);
         log.info("[FLASH SALE] {} store product(s) taken off sale", responses.size());
@@ -177,8 +191,11 @@ public class FlashSaleService {
     public ResponseEntity<ApiResponse<StoreProductResponse>> removeOneFromFlashSale(UUID storeProductId) {
         StoreProduct sp = storeProductRepository.findById(storeProductId)
                 .orElseThrow(() -> new IllegalArgumentException("Store product not found: " + storeProductId));
+        StoreActivityRecorder.Listing before = storeActivity == null ? null : storeActivity.listing(sp);
         clear(sp);
-        return ApiResponse.success(storeProductService.toResponse(storeProductRepository.save(sp), Instant.now()),
+        StoreProduct row = storeProductRepository.save(sp);
+        if (storeActivity != null) storeActivity.listingChanged(row, before, "Taken off the flash sale");
+        return ApiResponse.success(storeProductService.toResponse(row, Instant.now()),
                 "Product taken off the flash sale");
     }
 

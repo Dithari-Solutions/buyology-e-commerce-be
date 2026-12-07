@@ -55,6 +55,14 @@ public class StoreService {
         this.contaboObjectService = contaboObjectService;
     }
 
+    /** Puts changes in the activity history; absent where a test builds this service by hand. */
+    private StoreActivityRecorder storeActivity;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setStoreActivityRecorder(StoreActivityRecorder storeActivity) {
+        this.storeActivity = storeActivity;
+    }
+
     @Transactional
     public ResponseEntity<ApiResponse<StoreResponse>> createStore(CreateStoreRequest request, MultipartFile banner) {
         Country country = countryRepository.findById(request.getCountryId()).orElse(null);
@@ -86,6 +94,12 @@ public class StoreService {
         }
 
         StoreLocation location = createLocationWithHours(saved, request.getLocation());
+
+        if (storeActivity != null) {
+            storeActivity.store(com.buyology.ecommerce.activity.service.ActivityActions.STORE_CREATE, saved, com.buyology.ecommerce.activity.service.ActivityChanges.of()
+                    .set("country", country.getName())
+                    .set("status", saved.getStatus()));
+        }
 
         return ApiResponse.created(buildResponse(saved, translations, List.of(location)), "Store created successfully");
     }
@@ -173,6 +187,15 @@ public class StoreService {
             return ApiResponse.failure(HttpStatus.NOT_FOUND, "Store not found with id: " + id);
         }
 
+        // For the activity history: the store as it was before this edit.
+        String nameBefore = store.getName();
+        String slugBefore = store.getSlug();
+        String countryBefore = store.getCountry() == null ? null : store.getCountry().getName();
+        String emailBefore = store.getContactEmail();
+        String phoneBefore = store.getContactPhone();
+        String bannerBefore = store.getBannerUrl();
+        Object statusBefore = store.getStatus();
+
         if (request.getCountryId() != null) {
             Country country = countryRepository.findById(request.getCountryId()).orElse(null);
             if (country == null) {
@@ -197,6 +220,18 @@ public class StoreService {
         if (request.getContactPhone() != null) store.setContactPhone(request.getContactPhone());
 
         Store saved = storeRepository.save(store);
+        if (storeActivity != null) {
+            com.buyology.ecommerce.activity.service.ActivityChanges details = com.buyology.ecommerce.activity.service.ActivityChanges.of()
+                    .change("name", nameBefore, saved.getName())
+                    .change("slug", slugBefore, saved.getSlug())
+                    .change("country", countryBefore, saved.getCountry() == null ? null : saved.getCountry().getName())
+                    .change("contactEmail", emailBefore, saved.getContactEmail())
+                    .change("contactPhone", phoneBefore, saved.getContactPhone())
+                    .touched("banner", bannerBefore, saved.getBannerUrl());
+            if (!details.isEmpty()) storeActivity.store(com.buyology.ecommerce.activity.service.ActivityActions.STORE_UPDATE, saved, details);
+            com.buyology.ecommerce.activity.service.ActivityChanges status = com.buyology.ecommerce.activity.service.ActivityChanges.of().change("status", statusBefore, saved.getStatus());
+            if (!status.isEmpty()) storeActivity.store(com.buyology.ecommerce.activity.service.ActivityActions.STORE_STATUS_CHANGE, saved, status);
+        }
         return ApiResponse.success(buildResponse(saved,
                 translationRepository.findAllByStoreId(id),
                 locationRepository.findAllByStoreId(id)), "Store updated successfully");
@@ -210,6 +245,10 @@ public class StoreService {
         }
         store.setDeletedAt(Instant.now());
         storeRepository.save(store);
+        if (storeActivity != null) {
+            storeActivity.store(com.buyology.ecommerce.activity.service.ActivityActions.STORE_STATUS_CHANGE, store,
+                    com.buyology.ecommerce.activity.service.ActivityChanges.of().change("status", store.getStatus(), "DELETED"));
+        }
         return ApiResponse.success(null, "Store deleted successfully");
     }
 

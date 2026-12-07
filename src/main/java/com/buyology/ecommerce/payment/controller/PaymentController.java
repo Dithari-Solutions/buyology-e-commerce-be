@@ -85,6 +85,6 @@ public class PaymentController {
     @PostMapping("/refunds")
     public ResponseEntity<ApiResponse<RefundResponse>> initiateRefund(
             @Valid @RequestBody RefundRequest request) {
-        return ApiResponse.success(paymentService.initiateRefund(request), "Refund initiated successfully");
+        return ApiResponse.success(paymentService.initiateStaffRefund(request), "Refund initiated successfully");
     }
 }

@@ -36,6 +36,49 @@ public class StoreLocationService {
         this.expressEnabled = expressEnabled;
     }
 
+    /** Puts changes in the activity history; absent where a test builds this service by hand. */
+    private StoreActivityRecorder storeActivity;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setStoreActivityRecorder(StoreActivityRecorder storeActivity) {
+        this.storeActivity = storeActivity;
+    }
+
+    /** A location's details as the history compares them. Store addresses are business details. */
+    private static com.buyology.ecommerce.activity.service.ActivityChanges locationChanges(java.util.Map<String, Object> before, StoreLocation l) {
+        java.util.Map<String, Object> after = locationFields(l);
+        com.buyology.ecommerce.activity.service.ActivityChanges c = com.buyology.ecommerce.activity.service.ActivityChanges.of();
+        for (java.util.Map.Entry<String, Object> e : after.entrySet()) {
+            c.change(e.getKey(), before == null ? null : before.get(e.getKey()), e.getValue());
+        }
+        return c;
+    }
+
+    private static java.util.Map<String, Object> locationFields(StoreLocation l) {
+        java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("address", l.getAddress());
+        m.put("city", l.getCity());
+        m.put("state", l.getState());
+        m.put("country", l.getCountry());
+        m.put("postalCode", l.getPostalCode());
+        m.put("pin", l.getLatitude() == null || l.getLongitude() == null ? null : l.getLatitude() + ", " + l.getLongitude());
+        m.put("primary", l.getIsPrimary() == null ? null : (l.getIsPrimary() ? "Yes" : "No"));
+        m.put("status", l.getIsActive() == null ? null : (l.getIsActive() ? "ACTIVE" : "INACTIVE"));
+        return m;
+    }
+
+    /** "changed a location": which one (by its name before the edit), then what changed. */
+    private void recordLocation(StoreLocation l, String nameBefore, com.buyology.ecommerce.activity.service.ActivityChanges changes) {
+        if (storeActivity == null || l == null) return;
+        com.buyology.ecommerce.activity.service.ActivityChanges all = com.buyology.ecommerce.activity.service.ActivityChanges.of();
+        if (nameBefore != null) all.change("name", nameBefore, l.getBranchName());
+        all.addAll(changes);
+        if (all.isEmpty()) return;
+        storeActivity.store(com.buyology.ecommerce.activity.service.ActivityActions.STORE_LOCATION_CHANGE, l.getStore(), com.buyology.ecommerce.activity.service.ActivityChanges.of()
+                .set("location", nameBefore != null ? nameBefore : l.getBranchName())
+                .addAll(all));
+    }
+
     @Transactional
     public ResponseEntity<ApiResponse<StoreLocationResponse>> createLocation(
             UUID storeId, CreateStoreLocationRequest request) {
@@ -67,6 +110,7 @@ public class StoreLocationService {
         location.setIsPrimary(Boolean.TRUE.equals(request.getIsPrimary()));
 
         StoreLocation saved = locationRepository.save(location);
+        recordLocation(saved, null, locationChanges(null, saved));
         return ApiResponse.created(toResponse(saved), "Store location created successfully");
     }
 
@@ -97,6 +141,9 @@ public class StoreLocationService {
             return ApiResponse.failure(HttpStatus.NOT_FOUND, "Location not found with id: " + locationId);
         }
 
+        String nameBefore = location.getBranchName();
+        java.util.Map<String, Object> before = locationFields(location);
+
         // If promoting to primary, demote the existing primary
         if (Boolean.TRUE.equals(request.getIsPrimary()) && !Boolean.TRUE.equals(location.getIsPrimary())) {
             UUID storeId = location.getStore().getId();
@@ -120,6 +167,7 @@ public class StoreLocationService {
         if (request.getIsActive() != null) location.setIsActive(request.getIsActive());
 
         StoreLocation saved = locationRepository.save(location);
+        recordLocation(saved, nameBefore, locationChanges(before, saved));
         return ApiResponse.success(toResponse(saved), "Location updated successfully");
     }
 
@@ -129,8 +177,10 @@ public class StoreLocationService {
         if (location == null) {
             return ApiResponse.failure(HttpStatus.NOT_FOUND, "Location not found with id: " + locationId);
         }
+        java.util.Map<String, Object> before = locationFields(location);
         location.setIsActive(false);
         locationRepository.save(location);
+        recordLocation(location, location.getBranchName(), locationChanges(before, location));
         return ApiResponse.success(null, "Location deactivated successfully");
     }
 

@@ -189,6 +189,14 @@ public class ProductService {
         this.productWarrantyAssigner = productWarrantyAssigner;
     }
 
+    /** Puts product changes in the activity history; absent where a test builds this service by hand. */
+    private ProductActivityRecorder productActivity;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setProductActivityRecorder(ProductActivityRecorder productActivity) {
+        this.productActivity = productActivity;
+    }
+
     /**
      * Creates a new product with all associated data in a single atomic transaction:
      * translations (AZ, EN, AR), spec groups/options (descriptive only — there is no per-option price),
@@ -321,6 +329,12 @@ public class ProductService {
         // Index in Elasticsearch
         productSearchService.indexProduct(savedProduct, savedTranslations);
 
+        if (productActivity != null) {
+            productActivity.record(com.buyology.ecommerce.activity.service.ActivityActions.PRODUCT_CREATE,
+                    savedProduct.getId(), ProductActivityRecorder.titleOf(savedTranslations),
+                    com.buyology.ecommerce.activity.service.ActivityChanges.of().set("sku", savedProduct.getSku()));
+        }
+
         return ApiResponse.created(response, "Product created successfully");
     }
 
@@ -417,9 +431,14 @@ public class ProductService {
         if ("DELETED".equals(product.getStatus())) {
             throw new IllegalArgumentException("Restore the product from trash before changing its status");
         }
+        String statusBefore = product.getStatus();
         product.setStatus(normalized);
         product.setIsActive("ACTIVE".equals(normalized));
         productRepository.save(product);
+        if (productActivity != null && !normalized.equals(statusBefore)) {
+            productActivity.record(com.buyology.ecommerce.activity.service.ActivityActions.PRODUCT_STATUS_CHANGE, id, null,
+                    com.buyology.ecommerce.activity.service.ActivityChanges.of().change("status", statusBefore, normalized));
+        }
         return ApiResponse.success(null, "Product status updated to " + normalized);
     }
 
@@ -441,6 +460,11 @@ public class ProductService {
             translation.setSlug(translation.getSlug() + idSuffix);
         }
         translationRepository.saveAll(translations);
+
+        if (productActivity != null) {
+            productActivity.record(com.buyology.ecommerce.activity.service.ActivityActions.PRODUCT_TRASH, id,
+                    ProductActivityRecorder.titleOf(translations), null);
+        }
 
         return ApiResponse.success(null, "Product moved to trash");
     }
@@ -482,6 +506,11 @@ public class ProductService {
         }
         translationRepository.saveAll(translations);
 
+        if (productActivity != null) {
+            productActivity.record(com.buyology.ecommerce.activity.service.ActivityActions.PRODUCT_RESTORE, id,
+                    ProductActivityRecorder.titleOf(translations), null);
+        }
+
         return ApiResponse.success(toResponse(product, lang, true), "Product restored successfully");
     }
 
@@ -500,6 +529,19 @@ public class ProductService {
         if ("DELETED".equals(product.getStatus())) {
             throw new IllegalArgumentException("Restore the product from trash before editing it");
         }
+
+        // The activity history compares the product before and after this edit. Read now, before any
+        // field (or a translation, which applyTranslationPatch changes in place) is touched.
+        ProductActivityRecorder.Snapshot activityBefore = null;
+        String accessoriesBefore = null;
+        String specsBefore = null;
+        if (productActivity != null) {
+            activityBefore = productActivity.snapshot(product, translationRepository.findByProductId(id));
+            if (request.getAccessoryIds() != null) accessoriesBefore = accessoryKey(id);
+            if (request.getSpecs() != null) specsBefore = productActivity.specs(id);
+        }
+        int photosRemoved = 0;
+        int photosAdded = 0;
 
         // ── Scalar fields ────────────────────────────────────────────────────
         if (request.getCategoryId() != null) {
@@ -608,6 +650,7 @@ public class ProductService {
                 }
                 contaboObjectService.deleteFile(media.getUrl());
                 mediaRepository.delete(media);
+                photosRemoved++;
             }
         }
 
@@ -628,6 +671,7 @@ public class ProductService {
                 nextOrder++;
             }
             mediaRepository.saveAll(toAdd);
+            photosAdded = toAdd.size();
         }
 
         // ── Media: primary selection ─────────────────────────────────────────
@@ -641,7 +685,31 @@ public class ProductService {
         List<ProductTranslation> translations = translationRepository.findByProductId(id);
         productSearchService.indexProduct(product, translations);
 
+        if (productActivity != null && activityBefore != null) {
+            com.buyology.ecommerce.activity.service.ActivityChanges extra = com.buyology.ecommerce.activity.service.ActivityChanges.of();
+            if (request.getAccessoryIds() != null) extra.touched("accessories", accessoriesBefore, accessoryKey(id));
+            if (request.getSpecs() != null) {
+                specGroupRepository.flush(); // the new specs are read back with plain SQL
+                extra.touched("specifications", specsBefore, productActivity.specs(id));
+            }
+            if (photosAdded > 0 || photosRemoved > 0) {
+                List<String> said = new ArrayList<>();
+                if (photosAdded > 0) said.add(photosAdded + " added");
+                if (photosRemoved > 0) said.add(photosRemoved + " removed");
+                extra.set("photos", String.join(", ", said));
+            }
+            productActivity.recordEdit(id, activityBefore, productActivity.snapshot(product, translations), extra);
+        }
+
         return ApiResponse.success(toResponse(product, "EN", true), "Product updated successfully");
+    }
+
+    /** The products linked as accessories, as one sorted line, to tell whether an edit changed them. */
+    private String accessoryKey(UUID productId) {
+        return accessoryRepository.findByProductId(productId).stream()
+                .map(a -> a.getAccessory() == null ? "" : String.valueOf(a.getAccessory().getId()))
+                .sorted()
+                .collect(Collectors.joining(","));
     }
 
     private void applyTranslationPatch(Product product, UpdateProductRequest.TranslationPatch patch) {
@@ -742,13 +810,20 @@ public class ProductService {
         accessoryRepository.deleteAllInBatch(accessoryRepository.findByAccessoryId(productId));
 
         // 5. Translations
-        translationRepository.deleteAllInBatch(translationRepository.findByProductId(productId));
+        List<ProductTranslation> translations = translationRepository.findByProductId(productId);
+        String title = ProductActivityRecorder.titleOf(translations);
+        translationRepository.deleteAllInBatch(translations);
 
         // 6. Product
         productRepository.delete(product);
 
         // 7. Remove media files from Contabo S3
         contaboObjectService.deleteFolder("products/" + productId);
+
+        if (productActivity != null) {
+            productActivity.record(com.buyology.ecommerce.activity.service.ActivityActions.PRODUCT_DELETE, productId,
+                    title, null, "Deleted for good after 30 days in the trash");
+        }
     }
 
     /**

@@ -76,6 +76,14 @@ public class RefundRequestService {
     private final com.buyology.ecommerce.role.repository.UserRoleRepository userRoleRepository;
     private final com.buyology.ecommerce.store.service.StockReservationService stockReservationService;
 
+    /** The activity history; absent in narrow test contexts, where nothing is recorded. */
+    private com.buyology.ecommerce.activity.service.ActivityService activity;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setActivityService(com.buyology.ecommerce.activity.service.ActivityService activity) {
+        this.activity = activity;
+    }
+
     public RefundRequestService(RefundRequestRepository repository,
                                 RefundSettingService settingService,
                                 OrderRepository orderRepository,
@@ -504,6 +512,23 @@ public class RefundRequestService {
             req.setPaidAt(Instant.now());
             req.setPaidBy(adminId);
             req = repository.save(req);
+
+            if (activity != null) {
+                UUID storeId = null;
+                try {
+                    if (order != null && order.getItems() != null && !order.getItems().isEmpty()) {
+                        storeId = order.getItems().get(0).getStoreId();
+                    }
+                } catch (Exception ignored) {
+                    // recorded without its store
+                }
+                activity.record(com.buyology.ecommerce.activity.service.ActivityActions.ORDER_REFUND,
+                        com.buyology.ecommerce.activity.service.ActivityActions.ORDER, req.getOrderId(),
+                        req.getOrderId() == null ? null : req.getOrderId().toString().substring(0, 8), storeId,
+                        com.buyology.ecommerce.activity.service.ActivityChanges.of().set("amount",
+                                com.buyology.ecommerce.activity.service.ActivityChanges.amount(refundAmount, txCurrency)),
+                        "Refund request paid");
+            }
 
             notifyCompleted(req, order);
             return toResponse(req);

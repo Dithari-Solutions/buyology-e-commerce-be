@@ -20,6 +20,11 @@ public final class PermissionConstants {
 
     private PermissionConstants() {}
 
+    // ── Activity history ──────────────────────────────────────────────────────────
+    // See who changed which order, product, store, staff account or role, and when (the dashboard's
+    // Activity page and History cards). Names and emails of staff, so it is gated on its own.
+    public static final String ACTIVITY_READ = "activity:read";
+
     // ── Analytics ─────────────────────────────────────────────────────────────────
     // View website traffic: unique visitors, visits and page views on the dashboard home page.
     public static final String ANALYTICS_VISITOR_READ = "analytics:visitor:read";

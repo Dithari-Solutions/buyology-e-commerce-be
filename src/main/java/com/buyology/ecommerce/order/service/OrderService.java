@@ -183,6 +183,63 @@ public class OrderService {
     @jakarta.persistence.PersistenceContext
     private jakarta.persistence.EntityManager entityManager;
 
+    /** The activity history; absent in narrow test contexts, where nothing is recorded. */
+    private com.buyology.ecommerce.activity.service.ActivityService activity;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setActivityService(com.buyology.ecommerce.activity.service.ActivityService activity) {
+        this.activity = activity;
+    }
+
+    /**
+     * One entry in the activity history for a staff change to an order. Labelled as the dashboard
+     * shows an order (the first 8 characters of its id), with the store its items come from.
+     */
+    private void recordActivity(String action, UUID orderId, Order order,
+                                com.buyology.ecommerce.activity.service.ActivityChanges changes, String note) {
+        recordActivity(action, orderId, activityStoreOf(order), changes, note);
+    }
+
+    private void recordActivity(String action, UUID orderId, UUID storeId,
+                                com.buyology.ecommerce.activity.service.ActivityChanges changes, String note) {
+        if (activity == null || orderId == null) return;
+        activity.record(action, com.buyology.ecommerce.activity.service.ActivityActions.ORDER, orderId,
+                orderId.toString().substring(0, 8), storeId, changes, note);
+    }
+
+    /** The store an order's items come from: its pickup store, else its first item's. */
+    private static UUID activityStoreOf(Order order) {
+        try {
+            if (order == null) return null;
+            if (order.getPickupStoreId() != null) return order.getPickupStoreId();
+            if (order.getItems() != null && !order.getItems().isEmpty()) return order.getItems().get(0).getStoreId();
+        } catch (Exception ignored) {
+            // the store is a nicety; the entry is recorded without it
+        }
+        return null;
+    }
+
+    /**
+     * For the trash and restore entries: the order's store, read with the order taken straight back
+     * out of the persistence context, so this copy can never be flushed over the trash's own UPDATE.
+     */
+    private UUID activityStoreDetached(UUID orderId) {
+        if (activity == null) return null;
+        try {
+            Order o = orderRepo.findById(orderId).orElse(null);
+            UUID storeId = activityStoreOf(o);
+            if (o != null && entityManager != null) entityManager.detach(o);
+            return storeId;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String firstPresent(String a, String b) {
+        if (a != null && !a.isBlank()) return a;
+        return (b != null && !b.isBlank()) ? b : null;
+    }
+
     public OrderService(OrderRepository orderRepo,
                         OrderTrackingEventRepository trackingRepo,
                         CartRepository cartRepo,
@@ -2179,6 +2236,7 @@ public class OrderService {
                 .orElseThrow(() -> new OrderNotFoundException(orderId));
 
         validateTransition(order, req.getStatus());
+        OrderStatus statusBefore = order.getStatus();
 
         if (req.getStatus() == OrderStatus.PAID) {
             log.warn("[ORDER] Order {} marked PAID by hand by superadmin {}: {}",
@@ -2213,6 +2271,9 @@ public class OrderService {
                 null, null, null, adminUserId, "ADMIN");
 
         Order saved = orderRepo.save(order);
+        recordActivity(com.buyology.ecommerce.activity.service.ActivityActions.ORDER_STATUS_CHANGE, orderId, saved,
+                com.buyology.ecommerce.activity.service.ActivityChanges.of().change("status", statusBefore, req.getStatus()),
+                firstPresent(req.getStatus() == OrderStatus.CANCELLED ? req.getCancellationReason() : null, req.getNotes()));
         // Fire notifications ONLY after the status change is durably committed — otherwise a
         // constraint failure at flush/commit rolls the status back while the customer has
         // already been emailed/pushed (the exact "email sent but status didn't update" bug).
@@ -2329,6 +2390,12 @@ public class OrderService {
                     "trackingCode is required when marking a REGULAR as SHIPPED");
         }
 
+        var trackingChanges = com.buyology.ecommerce.activity.service.ActivityChanges.of()
+                .change("status", order.getStatus(), req.getStatus())
+                .change("trackingCode", order.getTrackingCode(),
+                        req.getTrackingCode() != null ? req.getTrackingCode() : order.getTrackingCode())
+                .change("carrier", order.getCarrierName(),
+                        req.getCarrierName() != null ? req.getCarrierName() : order.getCarrierName());
         if (req.getTrackingCode() != null) order.setTrackingCode(req.getTrackingCode());
         if (req.getCarrierName() != null)  order.setCarrierName(req.getCarrierName());
 
@@ -2338,6 +2405,8 @@ public class OrderService {
                 null, null, req.getLocationDescription(), adminUserId, "ADMIN");
 
         Order saved = orderRepo.save(order);
+        recordActivity(com.buyology.ecommerce.activity.service.ActivityActions.ORDER_STATUS_CHANGE, orderId, saved,
+                trackingChanges, req.getNotes());
         runAfterCommit(() -> broadcastStatusUpdate(saved, null));
         return toOrderResponse(saved);
     }
@@ -2968,6 +3037,10 @@ public class OrderService {
                 "Cash payment collected: " + collected + " " + saved.getCurrency()
                         + (notes != null && !notes.isBlank() ? " — " + notes : ""),
                 null, null, null, adminUserId, "ADMIN");
+        recordActivity(com.buyology.ecommerce.activity.service.ActivityActions.ORDER_CASH_COLLECTED, orderId, saved,
+                com.buyology.ecommerce.activity.service.ActivityChanges.of()
+                        .set("amount", com.buyology.ecommerce.activity.service.ActivityChanges.amount(collected, saved.getCurrency())),
+                notes);
         log.info("[ORDER] Cash collection recorded for order {} — {} {} by admin {}",
                 orderId, collected, saved.getCurrency(), adminUserId);
         return toOrderResponse(saved);
@@ -3561,12 +3634,16 @@ public class OrderService {
         if (orderStoreId != null && cp.getStoreId() != null && !cp.getStoreId().equals(orderStoreId)) {
             throw new IllegalArgumentException("Courier does not belong to this order's store");
         }
+        String courierBefore = order.getCourierName();
         order.setCourierUserId(cp.getId());
         order.setCourierName((safe(cp.getFirstName()) + " " + safe(cp.getLastName())).trim());
         order.setCourierPhone(cp.getPhone());
         appendTrackingEvent(order, order.getStatus(),
                 "Courier assigned: " + order.getCourierName(), null, null, null, adminId, "ADMIN");
         Order saved = orderRepo.save(order);
+        recordActivity(com.buyology.ecommerce.activity.service.ActivityActions.ORDER_COURIER_ASSIGN, orderId, saved,
+                com.buyology.ecommerce.activity.service.ActivityChanges.of().change("courier", courierBefore, saved.getCourierName()),
+                null);
         broadcastStatusUpdate(saved, null);
         notifyCustomerStatus(saved);
         return toOrderResponse(saved);
@@ -3656,10 +3733,13 @@ public class OrderService {
         if (!orderRepo.existsIncludingTrash(orderId)) {
             throw new NoSuchElementException("Order not found: " + orderId);
         }
+        // Read before it goes: once in the trash the entity's SQLRestriction hides it.
+        UUID storeBefore = activityStoreDetached(orderId);
         if (orderRepo.softDelete(orderId, adminUserId, Instant.now()) == 0) {
             throw new IllegalStateException("This order is already in the trash.");
         }
         log.warn("[ORDER-TRASH] Order {} moved to trash by {}", orderId, adminUserId);
+        recordActivity(com.buyology.ecommerce.activity.service.ActivityActions.ORDER_TRASH, orderId, storeBefore, null, null);
     }
 
     /** Bring an order back out of the trash. */
@@ -3669,6 +3749,7 @@ public class OrderService {
             throw new NoSuchElementException("That order is not in the trash.");
         }
         log.warn("[ORDER-TRASH] Order {} restored", orderId);
+        recordActivity(com.buyology.ecommerce.activity.service.ActivityActions.ORDER_RESTORE, orderId, activityStoreDetached(orderId), null, null);
     }
 
     /** The trash, newest first. */

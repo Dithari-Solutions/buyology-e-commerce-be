@@ -58,6 +58,24 @@ public class StoreProductService {
         this.storeProductVariantRepository = storeProductVariantRepository;
     }
 
+    /** Puts changes in the activity history; absent where a test builds this service by hand. */
+    private StoreActivityRecorder storeActivity;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setStoreActivityRecorder(StoreActivityRecorder storeActivity) {
+        this.storeActivity = storeActivity;
+    }
+
+    /** "added a product to the store", with the product and its price. */
+    private StoreProduct recordAssigned(StoreProduct sp) {
+        if (storeActivity != null && sp != null && sp.getProduct() != null) {
+            storeActivity.store(com.buyology.ecommerce.activity.service.ActivityActions.STORE_PRODUCT_ASSIGN, sp.getStore(), com.buyology.ecommerce.activity.service.ActivityChanges.of()
+                    .set("product", storeActivity.productTitle(sp.getProduct().getId()))
+                    .set("price", sp.getStorePrice()));
+        }
+        return sp;
+    }
+
     // ── Assign product to store ───────────────────────────────────────────────
 
     @Transactional
@@ -100,7 +118,7 @@ public class StoreProductService {
                 throw new IllegalArgumentException("Product is already assigned to this store");
             }
             return ApiResponse.created(
-                    toResponse(reviveAssignment(existing, request)),
+                    toResponse(recordAssigned(reviveAssignment(existing, request))),
                     "Product assigned to store successfully");
         }
 
@@ -121,6 +139,7 @@ public class StoreProductService {
             }
         }
 
+        recordAssigned(saved);
         return ApiResponse.created(toResponse(saved), "Product assigned to store successfully");
     }
 
@@ -181,6 +200,7 @@ public class StoreProductService {
             UUID storeId, UUID storeProductId, UpdateStoreProductRequest request) {
 
         StoreProduct sp = resolveStoreProduct(storeId, storeProductId);
+        StoreActivityRecorder.Listing listingBefore = storeActivity == null ? null : storeActivity.listing(sp);
 
         // Only when the request moves one of the two. An edit to anything else must keep working on a
         // listing already stored at zero: switching that listing off is how it gets dealt with.
@@ -316,6 +336,7 @@ public class StoreProductService {
         for (StoreProductVariant spv : storeProductVariantRepository.findByStoreProduct_Id(saved.getId())) {
             warnIfVariantPriceWillNotBeCharged(saved, spv);
         }
+        if (storeActivity != null) storeActivity.listingChanged(saved, listingBefore, null);
         return ApiResponse.success(toResponse(saved, now), "Store product updated");
     }
 
@@ -324,9 +345,14 @@ public class StoreProductService {
     @Transactional
     public ResponseEntity<ApiResponse<Void>> removeProduct(UUID storeId, UUID storeProductId) {
         StoreProduct sp = resolveStoreProduct(storeId, storeProductId);
+        boolean wasListed = sp.getDeletedAt() == null;
         sp.setIsActive(false);
         sp.setDeletedAt(Instant.now());
         storeProductRepository.save(sp);
+        if (storeActivity != null && wasListed && sp.getProduct() != null) {
+            storeActivity.store(com.buyology.ecommerce.activity.service.ActivityActions.STORE_PRODUCT_REMOVE, sp.getStore(), com.buyology.ecommerce.activity.service.ActivityChanges.of()
+                    .set("product", storeActivity.productTitle(sp.getProduct().getId())));
+        }
 
         // The variant rows too. Removing the parent used to leave them isActive, and their `stock` is
         // real inventory the order path decrements — so a removed assignment could still have units taken
@@ -363,12 +389,22 @@ public class StoreProductService {
                 .filter(v -> v.getStoreProduct().getId().equals(sp.getId()))
                 .orElseThrow(() -> new IllegalArgumentException("Store variant not found: " + storeVariantId));
 
+        BigDecimal priceBefore = spv.getStorePrice();
+        Integer stockBefore = spv.getStock();
+        Boolean activeBefore = spv.getIsActive();
         if (request.getStorePrice() != null) spv.setStorePrice(request.getStorePrice());
         if (request.getStock() != null) spv.setStock(request.getStock());
         if (request.getIsActive() != null) spv.setIsActive(request.getIsActive());
 
         Instant now = Instant.now();
         StoreProductVariant saved = storeProductVariantRepository.save(spv);
+        if (storeActivity != null) {
+            storeActivity.variantChanged(sp, saved.getVariant() == null ? null : saved.getVariant().getSku(),
+                    com.buyology.ecommerce.activity.service.ActivityChanges.of().change("price", priceBefore, saved.getStorePrice()),
+                    com.buyology.ecommerce.activity.service.ActivityChanges.of().change("stock", stockBefore, saved.getStock()),
+                    com.buyology.ecommerce.activity.service.ActivityChanges.of().change("listed", StoreActivityRecorder.yesNo(activeBefore),
+                            StoreActivityRecorder.yesNo(saved.getIsActive())));
+        }
         // Both write paths, not just the assign: a variant is far more likely to acquire a price of its
         // own by a later edit than at the moment it is attached.
         warnIfVariantPriceWillNotBeCharged(sp, saved);

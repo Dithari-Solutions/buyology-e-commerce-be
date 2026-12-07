@@ -81,6 +81,14 @@ public class PaymentService {
     /** See {@code payments.cart-first-enabled} in application-prod.properties. */
     private final boolean cartFirstEnabled;
 
+    /** The activity history; absent in narrow test contexts, where nothing is recorded. */
+    private com.buyology.ecommerce.activity.service.ActivityService activity;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setActivityService(com.buyology.ecommerce.activity.service.ActivityService activity) {
+        this.activity = activity;
+    }
+
     public PaymentService(
             RefundClaimStore refundClaimStore,
             PaymentProviderRepository providerRepo,
@@ -1982,6 +1990,33 @@ public class PaymentService {
     // =========================================================================
     // Refunds
     // =========================================================================
+
+    /**
+     * {@link #initiateRefund} for a refund a staff member asked for, which also goes in the activity
+     * history. The automatic refunds (after a cancellation, by the reconciler) call
+     * {@link #initiateRefund} directly and are not recorded as anyone's action.
+     */
+    public RefundResponse initiateStaffRefund(RefundRequest req) {
+        RefundResponse refund = initiateRefund(req);
+        if (activity != null && refund != null) {
+            try {
+                UUID orderId = refund.getTransactionId() == null ? null
+                        : transactionRepo.findById(refund.getTransactionId())
+                                .map(com.buyology.ecommerce.payment.domain.PaymentTransaction::getAppOrderId).orElse(null);
+                if (orderId != null) {
+                    activity.record(com.buyology.ecommerce.activity.service.ActivityActions.ORDER_REFUND,
+                            com.buyology.ecommerce.activity.service.ActivityActions.ORDER, orderId,
+                            orderId.toString().substring(0, 8), null,
+                            com.buyology.ecommerce.activity.service.ActivityChanges.of().set("amount",
+                                    com.buyology.ecommerce.activity.service.ActivityChanges.amount(refund.getAmount(), refund.getCurrency())),
+                            req.getReason());
+                }
+            } catch (Exception e) {
+                log.warn("Refund {} not recorded in the activity history: {}", refund.getId(), e.getClass().getSimpleName());
+            }
+        }
+        return refund;
+    }
 
     /**
      * Refunds a payment.

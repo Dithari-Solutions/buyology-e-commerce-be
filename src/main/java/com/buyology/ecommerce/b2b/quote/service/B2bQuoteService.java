@@ -99,6 +99,27 @@ public class B2bQuoteService {
     @Value("${app.web-base-url:https://buyology.online}")
     private String webBaseUrl;
 
+    /** The activity history; absent in narrow test contexts, where nothing is recorded. */
+    private com.buyology.ecommerce.activity.service.ActivityService activity;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setActivityService(com.buyology.ecommerce.activity.service.ActivityService activity) {
+        this.activity = activity;
+    }
+
+    /** A B2B order's payment checked or sent back, in the activity history (labelled as the dashboard shows an order). */
+    private void recordOrderActivity(String action, com.buyology.ecommerce.order.domain.Order o, OrderStatus before, String note) {
+        if (activity == null || o == null || o.getId() == null) return;
+        UUID storeId = null;
+        try {
+            if (o.getItems() != null && !o.getItems().isEmpty()) storeId = o.getItems().get(0).getStoreId();
+        } catch (Exception ignored) {
+            // recorded without its store
+        }
+        activity.record(action, com.buyology.ecommerce.activity.service.ActivityActions.ORDER, o.getId(), o.getId().toString().substring(0, 8), storeId,
+                com.buyology.ecommerce.activity.service.ActivityChanges.of().change("status", before, o.getStatus()), note);
+    }
+
     public B2bQuoteService(B2bQuoteRepository quoteRepo,
                            B2bQuoteItemRepository itemRepo,
                            B2bMembershipRepository membershipRepo,
@@ -709,11 +730,13 @@ public class B2bQuoteService {
         // Mark the pre-created order as paid — bank payment is confirmed.
         if (quote.getOrderId() != null) {
             orderRepo.findById(quote.getOrderId()).ifPresent(o -> {
+                OrderStatus before = o.getStatus();
                 o.setStatus(OrderStatus.PAID);
                 // Stamped here because this does not pass through OrderService.transitionTo, and
                 // paidAt is what isMoneyCollected() and the supplier payout read.
                 o.setPaidAt(Instant.now());
                 orderRepo.save(o);
+                recordOrderActivity(com.buyology.ecommerce.activity.service.ActivityActions.ORDER_PAYMENT_VERIFY, o, before, "Bank transfer checked");
             });
         }
 
@@ -747,6 +770,7 @@ public class B2bQuoteService {
         // Cancel the pending order so a re-submission builds a fresh one.
         if (quote.getOrderId() != null) {
             orderRepo.findById(quote.getOrderId()).ifPresent(o -> {
+                OrderStatus before = o.getStatus();
                 o.setCancelledAt(java.time.Instant.now());
                 o.setStatus(OrderStatus.CANCELLED);
                 // A B2B quote order never decremented stock — buildOrderFromQuote does not go
@@ -756,6 +780,8 @@ public class B2bQuoteService {
                 // remember. Same transaction as the status, which is what makes it exactly-once.
                 stockReservationService.releaseForOrder(o);
                 orderRepo.save(o);
+                String why = req.getReason() == null || req.getReason().isBlank() ? "" : ": " + req.getReason().strip();
+                recordOrderActivity(com.buyology.ecommerce.activity.service.ActivityActions.ORDER_STATUS_CHANGE, o, before, "Bank transfer sent back" + why);
             });
             quote.setOrderId(null);
         }

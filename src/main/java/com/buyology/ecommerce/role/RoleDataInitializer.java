@@ -62,6 +62,7 @@ public class RoleDataInitializer implements ApplicationRunner {
      * editing, so it stays the recovery path for any permission mistake made in the console.
      */
     private static final List<String> ALL_PERMISSIONS = List.of(
+            PermissionConstants.ACTIVITY_READ,
             PermissionConstants.ANALYTICS_VISITOR_READ,
             PermissionConstants.ASSISTANT_CONVERSATION_READ,
             PermissionConstants.B2B_COUNTRY_READ,
